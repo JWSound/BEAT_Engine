@@ -83,6 +83,12 @@ those calls create and free a temporary dense Q. Switching back to combined
 assembly reuses the same sparse cache. Existing backend, symmetry and retained
 FEM-node compatibility checks remain in force.
 
+CUDA static condensation reuses a host FEM numeric workspace for prepared
+bulk-loss models without wall impedance or thermoviscous corrections. Other
+models retain the general assembly path. Repeated numeric factorization gathers
+values directly into the existing CSR order while the symbolic analysis is
+compatible. Both workspaces belong to the prepared cache.
+
 ## Qualification and tuning
 
 The 200-frequency Multi_region_SAWMOD experiment on an RTX 2080 Ti reduced warmed
