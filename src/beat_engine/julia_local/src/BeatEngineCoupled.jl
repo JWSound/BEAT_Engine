@@ -2369,14 +2369,14 @@ function _build_coupled_system(
     prepared.retained_fem_vertices == retained_fem_vertices ||
         error("Coupled cache retained FEM vertices do not match the current moving surfaces.")
     omega = T(2pi) * frequency_hz
-    wavenumber = omega / sound_speed
     stage_started = time_ns()
     eligible = bem_backend == :cuda && assembly_mode == :combined && static_condensation && !isnothing(cache)
     overlap, calibrating = eligible ? _cuda_overlap_policy(prepared) : (false, false)
     if overlap
-        tasks.bem = job = _spawn_cuda_bem(bem_mesh, prepared, wavenumber,
+        tasks.bem = job = _spawn_cuda_bem(bem_mesh, prepared, omega / sound_speed,
                                          coupled_bem_image_fusion, coupled_bem_max_registers)
     end
+    wavenumber = omega / sound_speed
     fem_system = assemble_fem_dynamic_stiffness(
         prepared.stiffness,
         prepared.mass,
