@@ -1556,3 +1556,19 @@ elseif get(ENV, "BLAB_RUN_COUPLED_METAL", "0") == "1"
 else
     @info "Set BLAB_RUN_COUPLED_METAL=1 to run the Metal coupled solve validation."
 end
+
+@testset "CUDA overlap calibration uses warm cache hits" begin
+    samples = (serial=Float64[], parallel=Float64[])
+    cache = (cuda_stage_samples=samples, cuda_fem_analysis=Ref{Any}(nothing))
+    withenv("BLAB_COUPLED_STAGE_OVERLAP" => "auto") do
+        @test BeatEngineCoupled._cuda_overlap_policy(cache) == (false, false)
+        if Threads.nthreads() > 1
+            cache.cuda_fem_analysis[] = :ready
+            for (parallel, elapsed) in ((false, .10), (true, .08), (false, .11), (true, .07))
+                @test BeatEngineCoupled._cuda_overlap_policy(cache) == (parallel, true)
+                push!(parallel ? samples.parallel : samples.serial, elapsed)
+            end
+            @test BeatEngineCoupled._cuda_overlap_policy(cache) == (true, false)
+        end
+    end
+end
