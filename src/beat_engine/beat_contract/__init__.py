@@ -12,7 +12,7 @@ import json
 import math
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 COMPILED_SYSTEM_VERSION = 3
 SYSTEM_SOLVE_REQUEST_VERSION = 1
@@ -273,6 +273,104 @@ def _impedance_outputs(request: dict) -> None:
                 )
 
 
+# Region materials (loss_model). A loss model without "model" is legacy air.
+# Each porous model lists its required SI parameters with their admissible range;
+# each frame lists the extra parameters it needs. Keep in sync with BeatEngineContract.jl.
+class _ParameterRange(NamedTuple):
+    """Admissible range of a porous parameter; `high=None` is unbounded."""
+
+    low: float
+    high: float | None
+    low_inclusive: bool
+
+
+_POROUS_PARAMETERS = {
+    "porosity": _ParameterRange(low=0.0, high=1.0, low_inclusive=False),
+    "flow_resistivity_pa_s_per_m2": _ParameterRange(low=0.0, high=None, low_inclusive=False),
+    "tortuosity": _ParameterRange(low=1.0, high=None, low_inclusive=True),
+    "viscous_characteristic_length_m": _ParameterRange(low=0.0, high=None, low_inclusive=False),
+    "thermal_characteristic_length_m": _ParameterRange(low=0.0, high=None, low_inclusive=False),
+    "static_thermal_permeability_m2": _ParameterRange(low=0.0, high=None, low_inclusive=False),
+    "frame_density_kg_per_m3": _ParameterRange(low=0.0, high=None, low_inclusive=False),
+}
+_JCA_PARAMETERS = (
+    "porosity",
+    "flow_resistivity_pa_s_per_m2",
+    "tortuosity",
+    "viscous_characteristic_length_m",
+    "thermal_characteristic_length_m",
+)
+REGION_MATERIAL_MODELS = {
+    "air": (),
+    "jca": _JCA_PARAMETERS,
+    "jcal": (*_JCA_PARAMETERS, "static_thermal_permeability_m2"),
+}
+REGION_MATERIAL_FRAMES = {"rigid": (), "limp": ("frame_density_kg_per_m3",)}
+_POROUS_BOUNDARY_KINDS = frozenset({"rigid", "moving", "interface", "unused"})
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def region_material_model(loss_model: dict) -> str:
+    """Return the material model of a validated region loss model."""
+    return loss_model.get("model", "air")
+
+
+def _region_material(region: dict) -> None:
+    path = f"region {region['id']}.loss_model"
+    loss_model = region["loss_model"]
+    if "thermoviscous_wall_losses" in loss_model:
+        _fail(path, "assign thermoviscous wall losses to boundary parameters")
+    model = region_material_model(loss_model)
+    if not isinstance(model, str) or model not in REGION_MATERIAL_MODELS:
+        _fail(path, f"model {model!r} is not one of {sorted(REGION_MATERIAL_MODELS)}")
+    allowed = {"model"}
+    if model == "air":
+        allowed.add("bulk_loss_factor")
+        factor = loss_model.get("bulk_loss_factor", 0.0)
+        if not _number(factor) or not 0.0 <= factor <= 1.0:
+            _fail(path, "bulk_loss_factor must be a number between 0 and 1")
+    else:
+        if region["kind"] != "bounded_air":
+            _fail(path, f"porous model {model!r} requires a bounded region")
+        frame = loss_model.get("frame")
+        if not isinstance(frame, str) or frame not in REGION_MATERIAL_FRAMES:
+            _fail(path, f"frame {frame!r} is not one of {sorted(REGION_MATERIAL_FRAMES)}")
+        allowed.add("frame")
+        for key in (*REGION_MATERIAL_MODELS[model], *REGION_MATERIAL_FRAMES[frame]):
+            allowed.add(key)
+            limits = _POROUS_PARAMETERS[key]
+            value = loss_model.get(key)
+            if (
+                not _number(value)
+                or (value < limits.low if limits.low_inclusive else value <= limits.low)
+                or (limits.high is not None and value > limits.high)
+            ):
+                bound = f"{'>=' if limits.low_inclusive else '>'} {limits.low:g}" + (
+                    "" if limits.high is None else f" and <= {limits.high:g}"
+                )
+                _fail(path, f"{key} must be a number {bound}")
+    unknown = sorted(set(loss_model) - allowed)
+    if unknown:
+        _fail(path, f"unknown {model} material keys: {', '.join(unknown)}")
+
+
+def _porous_boundary(boundary: dict) -> None:
+    parameters = boundary["parameters"]
+    if (
+        boundary["kind"] not in _POROUS_BOUNDARY_KINDS
+        or parameters.get("thermoviscous_wall_losses", "off") != "off"
+        or "wall_impedance" in parameters
+    ):
+        _fail(
+            f"boundary {boundary['id']}",
+            "porous regions allow only rigid, moving, interface or unused boundaries "
+            "without thermoviscous wall losses or wall impedance",
+        )
+
+
 def _graph(system: dict) -> None:
     _mesh_validator()(system)
     collections = {}
@@ -283,14 +381,15 @@ def _graph(system: dict) -> None:
         collections[key] for key in ("meshes", "regions", "boundaries", "components")
     )
     for region in regions.values():
-        if "thermoviscous_wall_losses" in region["loss_model"]:
-            _fail(f"region {region['id']}.loss_model", "assign thermoviscous wall losses to boundary parameters")
+        _region_material(region)
         _references(region["mesh_ids"], meshes, f"region {region['id']}.mesh_ids")
         for group in region["volume_groups"]:
             if group["mesh_id"] not in region["mesh_ids"] or group["dimension"] != 3:
                 _fail(f"region {region['id']}.volume_groups", "must reference a volume group on a region mesh")
     for boundary in boundaries.values():
         _references([boundary["region_id"]], regions, f"boundary {boundary['id']}.region_id")
+        if region_material_model(regions[boundary["region_id"]]["loss_model"]) != "air":
+            _porous_boundary(boundary)
         if boundary["parameters"].get("thermoviscous_wall_losses", "off") != "off" and (
             regions[boundary["region_id"]]["kind"] != "bounded_air"
             or boundary["kind"] != "rigid"
@@ -343,3 +442,19 @@ def validate_solve_request(raw: dict) -> None:
     _unique([output["id"] for output in raw["outputs"]], "request.outputs")
     _scattering_outputs(raw)
     _impedance_outputs(raw)
+
+
+@lru_cache(maxsize=1)
+def porous_mesh_resolution() -> dict:
+    """Minimum elements per porous wavelength by FEM element order, from the filled-tube
+    convergence study ("Mesh resolution" in docs/Porous Materials.md)."""
+    return json.loads(Path(__file__).with_name("porous-mesh-resolution.json").read_text(encoding="utf-8"))
+
+
+def porous_mesh_edge_length_m(wavelength_m: float, element_order: int) -> float:
+    """Largest mean tetrahedron edge length that meets the study's target error in a porous
+    region whose wavelength 2 pi / Re(k_eq) at the maximum frequency is ``wavelength_m``."""
+    thresholds = porous_mesh_resolution()["min_elements_per_wavelength"]
+    if str(element_order) not in thresholds:
+        raise ValueError(f"No porous mesh-resolution threshold for element order {element_order}.")
+    return wavelength_m / thresholds[str(element_order)]
