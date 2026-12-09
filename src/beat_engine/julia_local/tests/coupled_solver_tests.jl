@@ -14,6 +14,18 @@ const COUPLED_FIXTURE_ROOT = joinpath(@__DIR__, "fixtures")
 const COUPLED_QUADRATURE_ORDER = parse(Int, get(ENV, "BLAB_COUPLED_QUADRATURE_ORDER", "1"))
 const COUPLED_SINGULAR_ORDER = parse(Int, get(ENV, "BLAB_COUPLED_SINGULAR_ORDER", "1"))
 
+@testset "FEM numeric workspace with distinct sparse patterns" begin
+    K = sparse(Float32[3 0 1; 0 2 0; 1 0 4])
+    M = sparse(Float32[1 1 0; 1 2 0; 0 0 1])
+    L = sparse(Float32[0 0 0; 0 0 1; 0 1 0])
+    workspace = BeatEngineCoupled._stiffness_workspace(K, M, L)
+    for k in (0f0, 1f0, 3f0, 1f0)
+        computed = BeatEngineCoupled._update_cuda_stiffness!(workspace, k)
+        @test computed === first(workspace)
+        @test computed == assemble_fem_dynamic_stiffness(K, M, k; bulk_loss_mass=L)
+    end
+end
+
 @testset "electrodynamic voice-coil impedance models" begin
     simple = ElectrodynamicTransducer{Float64}(
         "component:simple",

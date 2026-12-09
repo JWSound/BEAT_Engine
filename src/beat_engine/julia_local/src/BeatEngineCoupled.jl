@@ -591,6 +591,80 @@ function assemble_fem_dynamic_stiffness(
     return system - Complex{T}(0, propagation_sign() * squared_wavenumber) .* bulk_loss_mass
 end
 
+# Prepared operators are frequency-invariant. Align their stored entries once,
+# retaining the structural union even if a coefficient cancels at one frequency.
+function _stiffness_workspace(K, M, L)
+    pattern(A) = SparseMatrixCSC(size(A)..., A.colptr, A.rowval, ones(Int8, nnz(A)))
+    combined = pattern(K) + pattern(M) + pattern(L)
+    function align(A)
+        values = zeros(eltype(A), nnz(combined))
+        for col in axes(A, 2)
+            pos = combined.colptr[col]
+            for i in nzrange(A, col)
+                while combined.rowval[pos] < A.rowval[i]
+                    pos += 1
+                end
+                values[pos] = A.nzval[i]
+            end
+        end
+        return values
+    end
+    matrix = SparseMatrixCSC(size(K)..., combined.colptr, combined.rowval,
+                             Vector{Complex{eltype(K)}}(undef, nnz(combined)))
+    return (matrix, align(K), align(M), align(L))
+end
+
+function _cached_cuda_stiffness(prepared, k)
+    if isnothing(prepared.cuda_stiffness[])
+        prepared.cuda_stiffness[] = _stiffness_workspace(
+            prepared.stiffness, prepared.mass, prepared.bulk_loss_mass)
+    end
+    return _update_cuda_stiffness!(prepared.cuda_stiffness[], k)
+end
+
+function _update_cuda_stiffness!(workspace, k)
+    matrix, stiffness, mass, loss = workspace
+    squared = k^2
+    damping = complex(zero(k), propagation_sign() * squared)
+    @inbounds for i in eachindex(matrix.nzval)
+        matrix.nzval[i] = complex(stiffness[i]) - squared * mass[i] - damping * loss[i]
+    end
+    return matrix
+end
+
+function _csr_value_workspace(system, condensation)
+    # Carry each CSC value's original position through the same permutation.
+    # Transposed CSC storage has CSR ordering without conjugating complex data.
+    labels = SparseMatrixCSC(size(system)..., system.colptr, system.rowval,
+                             collect(eachindex(system.nzval)))
+    perm = condensation.permutation
+    ordered = copy(transpose(labels[perm, perm]))
+    # cuSPARSE may choose a different in-row order. Build the map against
+    # the actual descriptor once and leave its device pointers unchanged.
+    device_rows = Array(condensation.device_system.rowPtr)
+    device_cols = Array(condensation.device_system.colVal)
+    ordered.colptr == device_rows || error("Inconsistent FEM CSR row structure.")
+    indices = ordered.nzval
+    if ordered.rowval != device_cols
+        indices = similar(ordered.nzval)
+        for row in axes(ordered, 2), i in nzrange(ordered, row)
+            lo, hi = ordered.colptr[row], ordered.colptr[row + 1] - 1
+            col = device_cols[i]
+            j = searchsortedfirst(view(ordered.rowval, lo:hi), col) + lo - 1
+            j <= hi && ordered.rowval[j] == col || error("Inconsistent FEM CSR column.")
+            indices[i] = ordered.nzval[j]
+        end
+    end
+    return (indices=indices, values=similar(system.nzval))
+end
+
+function _upload_fem_values!(destination, workspace, source)
+    @inbounds for i in eachindex(workspace.indices)
+        workspace.values[i] = source[workspace.indices[i]]
+    end
+    copyto!(destination, workspace.values)
+end
+
 function miki_rigid_backed_surface_admittance(
     frequency_hz::T,
     sound_speed::T,
@@ -1385,6 +1459,7 @@ function prepare_coupled_cache(
         stiffness=stiffness,
         mass=mass,
         bulk_loss_mass=bulk_loss_mass,
+        cuda_stiffness=Ref{Any}(nothing),
         bulk_loss_factor_by_vertex=T.(collect(bulk_loss_factor_by_vertex)),
         wall_impedance_operators=wall_impedance_operators,
         thermoviscous_operator=thermoviscous_operator,
@@ -1455,6 +1530,7 @@ function release_coupled_cache!(cache)
         return nothing
     end
     cache.bem_backend == :cuda || return nothing
+    cache.cuda_stiffness[] = nothing
     _release_cuda_fem_analysis!(cache.cuda_fem_analysis)
     _unsafe_free_cuda_fields!(
         cache.device_cache,
@@ -1823,7 +1899,7 @@ function _build_cuda_fem_condensation(
             condensation=condensation, borrowed=Ref(false), device=cuda.device(),
             value_type=eltype(fem_system), shape=size(fem_system),
             colptr=copy(fem_system.colptr), rowval=copy(fem_system.rowval),
-            retained=retained,
+            retained=retained, values=Ref{Any}(nothing),
         )
         analysis_cache[] = workspace
         timings = condensation.timings
@@ -1834,15 +1910,13 @@ function _build_cuda_fem_condensation(
         nnz(interface_operators.fem_load[interior, :]) == 0 || error(
             "FEM static condensation currently requires interface loads to have support only on interface nodes.",
         )
-        device_values = nothing
         device_rhs = nothing
         device_solution = nothing
         try
-            # Use the existing CSR conversion to preserve its exact value order.
-            # Keep the matrix descriptor and its GPU pointers stable across calls.
-            permutation = condensation.permutation
-            device_values = cuda.CUSPARSE.CuSparseMatrixCSR(fem_system[permutation, permutation])
-            copyto!(condensation.device_system.nzVal, device_values.nzVal)
+            if isnothing(workspace.values[])
+                workspace.values[] = _csr_value_workspace(fem_system, condensation)
+            end
+            _upload_fem_values!(condensation.device_system.nzVal, workspace.values[], fem_system.nzval)
             device_rhs = cuda.zeros(Complex{T}, size(fem_system, 1))
             device_solution = similar(device_rhs)
             factorization_started = time_ns()
@@ -1858,7 +1932,6 @@ function _build_cuda_fem_condensation(
             _release_cuda_fem_analysis!(analysis_cache)
             rethrow()
         finally
-            isnothing(device_values) || _unsafe_free_cuda_fields!(device_values, (:rowPtr, :colVal, :nzVal))
             isnothing(device_rhs) || cuda.unsafe_free!(device_rhs)
             isnothing(device_solution) || cuda.unsafe_free!(device_solution)
         end
@@ -2315,12 +2388,16 @@ function build_coupled_system(
         error("Coupled cache retained FEM vertices do not match the current moving surfaces.")
     omega = T(2pi) * frequency_hz
     wavenumber = omega / sound_speed
-    fem_system = assemble_fem_dynamic_stiffness(
-        prepared.stiffness,
-        prepared.mass,
-        wavenumber;
-        bulk_loss_mass=prepared.bulk_loss_mass,
-    )
+    fem_system = if bem_backend == :cuda && static_condensation && !isnothing(cache) &&
+                    !isnothing(prepared.bulk_loss_mass) && isnothing(prepared.thermoviscous_operator) && isempty(prepared.wall_impedance_operators)
+        current = prepared.cuda_fem_analysis[]
+        !isnothing(current) && current.borrowed[] &&
+            error("Release the previous frequency system before reusing FEM analysis.")
+        _cached_cuda_stiffness(prepared, wavenumber)
+    else
+        assemble_fem_dynamic_stiffness(prepared.stiffness, prepared.mass, wavenumber;
+                                       bulk_loss_mass=prepared.bulk_loss_mass)
+    end
     fem_system = add_thermoviscous_terms(
         fem_system, prepared.thermoviscous_operator, frequency_hz, sound_speed, density)
     wall_admittances = Complex{T}[
