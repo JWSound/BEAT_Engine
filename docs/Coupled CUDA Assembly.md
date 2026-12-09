@@ -106,3 +106,11 @@ both phasor conventions, symmetry modes, register-cap and separate/fused paths,
 complex source columns, coupled solves, cache reuse and diagnostic fallback.
 It runs as part of the CUDA `runtests.jl` suite. The standalone CPU reference gate
 remains mandatory for numerical changes. See [numerical test instructions](../src/beat_engine/julia_local/tests/README.md).
+
+On a multi-threaded CUDA worker, combined assembly with static condensation
+can launch BEM assembly on a separate task-local stream while the calling task
+forms and condenses FEM. `BLAB_COUPLED_STAGE_OVERLAP=on|off` forces the choice.
+The default `auto` alternates two serial and two parallel samples after symbolic
+analysis and keeps the schedule with the lower best elapsed time through the
+FEM/BEM join and BEM block formation. The calibration belongs to the prepared
+request cache. BEM and condensation timers can overlap.

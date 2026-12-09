@@ -1405,6 +1405,7 @@ function prepare_coupled_cache(
         device_sparse_blocks=device_sparse_blocks,
         field_cache=field_cache,
         cuda_fem_analysis=Ref{Any}(nothing),
+        cuda_stage_samples=(serial=Float64[], parallel=Float64[]),
         timings=(
             fem_matrix_cache_s=fem_matrix_cache_s,
             interface_operator_cache_s=interface_operator_cache_s,
@@ -2233,7 +2234,59 @@ function _release_interface_radiation_replay!(replay)
     return nothing
 end
 
-function build_coupled_system(
+function _spawn_cuda_bem(bem_mesh, prepared, wavenumber, coupled_bem_image_fusion, coupled_bem_max_registers)
+    cuda = BeatEngineCore.cuda_module()
+    device = cuda.device()
+    cuda.synchronize()  # Prepared device arrays were produced on the calling stream.
+    return Threads.@spawn begin
+        cuda.device!(device)
+        started = time_ns()
+        fused = coupled_bem_image_fusion &&
+                length(BeatEngineCore.symmetry_image_transforms(prepared.symmetry_mode)) > 1
+        try
+            ops = BeatEngineCore.assemble_coupled_burton_miller_cuda(
+                bem_mesh, prepared, wavenumber; fused=fused,
+                max_registers=fused ? coupled_bem_max_registers : 0)
+            (operators=ops, elapsed=(time_ns() - started) / 1e9)
+        finally
+            cuda.synchronize()
+        end
+    end
+end
+
+# Only compare cache hits: the first cuDSS symbolic analysis is not representative.
+function _cuda_overlap_policy(prepared)
+    setting = lowercase(strip(get(ENV, "BLAB_COUPLED_STAGE_OVERLAP", "auto")))
+    setting in ("auto", "on", "off") || error("Expected auto, on or off for BLAB_COUPLED_STAGE_OVERLAP.")
+    Threads.nthreads() > 1 || return (false, false)
+    setting != "auto" && return (setting == "on", false)
+    isnothing(prepared.cuda_fem_analysis[]) && return (false, false)
+    samples = prepared.cuda_stage_samples
+    if length(samples.parallel) < 2
+        return (length(samples.serial) > length(samples.parallel), true)
+    end
+    return (minimum(samples.parallel) < minimum(samples.serial), false)
+end
+
+mutable struct CudaCoupledBuildTasks
+    bem::Union{Nothing,Task}
+    condensation::Any
+end
+
+function build_coupled_system(args...; kwargs...)
+    tasks = CudaCoupledBuildTasks(nothing, nothing)
+    try
+        return _build_coupled_system(tasks, args...; kwargs...)
+    catch
+        # Join outstanding work before the caller can release the request cache.
+        _release_cuda_fem_condensation!(tasks.condensation)
+        isnothing(tasks.bem) || wait(tasks.bem)
+        rethrow()
+    end
+end
+
+function _build_coupled_system(
+    tasks::CudaCoupledBuildTasks,
     fem_mesh::VolumeMesh{T},
     bem_mesh::BoundaryMesh{T},
     interface_map::ConformingInterfaceMap,
@@ -2262,6 +2315,8 @@ function build_coupled_system(
     coupled_bem_image_fusion::Bool=true,
     coupled_bem_max_registers::Int=0,
 ) where {T<:AbstractFloat}
+    job = nothing
+    early_condensation = nothing
     assembly_mode = resolve_coupled_bem_assembly(coupled_bem_assembly, bem_backend, validation_diagnostics)
     (coupled_bem_max_registers == 0 || 32 <= coupled_bem_max_registers <= 255) ||
         error("coupled_bem_max_registers must be 0 (compiler default) or 32 through 255.")
@@ -2314,6 +2369,13 @@ function build_coupled_system(
     prepared.retained_fem_vertices == retained_fem_vertices ||
         error("Coupled cache retained FEM vertices do not match the current moving surfaces.")
     omega = T(2pi) * frequency_hz
+    stage_started = time_ns()
+    eligible = bem_backend == :cuda && assembly_mode == :combined && static_condensation && !isnothing(cache)
+    overlap, calibrating = eligible ? _cuda_overlap_policy(prepared) : (false, false)
+    if overlap
+        tasks.bem = job = _spawn_cuda_bem(bem_mesh, prepared, omega / sound_speed,
+                                         coupled_bem_image_fusion, coupled_bem_max_registers)
+    end
     wavenumber = omega / sound_speed
     fem_system = assemble_fem_dynamic_stiffness(
         prepared.stiffness,
@@ -2358,11 +2420,20 @@ function build_coupled_system(
     prescribed_bem_count = size(bem_prescribed_neumann, 2)
     fem_system_s = (time_ns() - fem_stage_started) / 1.0e9
 
+    early_condensation_s = 0.0
+    if !isnothing(job)
+        started = time_ns()
+        tasks.condensation = early_condensation = _build_cuda_fem_condensation(
+            fem_system, interface_operators, retained_fem_vertices;
+            analysis_cache=prepared.cuda_fem_analysis)
+        early_condensation_s = (time_ns() - started) / 1e9
+    end
     bem_operator_started = time_ns()
     fuse_images = assembly_mode == :combined && coupled_bem_image_fusion &&
         length(BeatEngineCore.symmetry_image_transforms(prepared.symmetry_mode)) > 1
     image_max_registers = fuse_images ? coupled_bem_max_registers : 0
-    operators = assembly_mode == :combined ? BeatEngineCore.assemble_coupled_burton_miller_cuda(
+    parallel_bem = isnothing(job) ? nothing : fetch(job)
+    operators = !isnothing(parallel_bem) ? parallel_bem.operators : assembly_mode == :combined ? BeatEngineCore.assemble_coupled_burton_miller_cuda(
         bem_mesh, prepared, wavenumber; fused=fuse_images, max_registers=image_max_registers,
     ) : assemble_regular_galerkin_operators(
         bem_mesh,
@@ -2389,7 +2460,7 @@ function build_coupled_system(
         # device buffers, so releasing it releases them.
         operators = metal_host_operators(operators)
     end
-    bem_operator_s = (time_ns() - bem_operator_started) / 1.0e9
+    bem_operator_s = isnothing(parallel_bem) ? (time_ns() - bem_operator_started) / 1.0e9 : parallel_bem.elapsed
     bem_matrix_started = time_ns()
     linear_backend = bem_backend in (:cuda, :rocm) && !validation_diagnostics ?
                      bem_backend : :cpu
@@ -2474,7 +2545,9 @@ function build_coupled_system(
     bem_matrix_s = (time_ns() - bem_matrix_started) / 1.0e9
 
     condensation_started = time_ns()
-    condensation = if !static_condensation
+    condensation = if !isnothing(early_condensation)
+        early_condensation
+    elseif !static_condensation
         nothing
     elseif bem_backend == :cuda
         _build_cuda_fem_condensation(
@@ -2492,7 +2565,12 @@ function build_coupled_system(
             motion_force=transducer_condensation ? resolved_transducer_operators.fem_force : nothing,
         )
     end
-    fem_condensation_s = (time_ns() - condensation_started) / 1.0e9
+    fem_condensation_s = isnothing(early_condensation) ? (time_ns() - condensation_started) / 1.0e9 : early_condensation_s
+
+    if calibrating
+        samples = prepared.cuda_stage_samples
+        push!(overlap ? samples.parallel : samples.serial, (time_ns() - stage_started) / 1e9)
+    end
 
     block_assembly_started = time_ns()
     fem_count = length(fem_mesh.vertices)
