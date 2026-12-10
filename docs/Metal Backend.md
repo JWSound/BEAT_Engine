@@ -844,6 +844,9 @@ Normal application use does not require these environment variables.
 | `BLAB_COUPLED_SWEEP_PIPELINE` | `auto` | Coupled sweeps: `auto` assembles the next frequency's BEM operators ahead when the run's own section times predict a saving (see [Coupled sweep pipeline](#coupled-sweep-pipeline)); `on` forces it from the second frequency, `off` never. Needs more than one Julia thread. |
 | `BLAB_COUPLED_SWEEP_PIPELINE_MIN_SAVING` | `0.10` | Smallest modelled saving, as a fraction of a sequential frequency, that starts the coupled sweep pipeline under `auto`. |
 | `BLAB_COUPLED_DENSE_REFINEMENT` | `auto` on Metal and CPU, `off` on CUDA/ROCm | Coupled Float32 solves: assemble the dense system in `ComplexF64`, factor in `ComplexF32`, refine to the Float64 backward error (falls back to a `ComplexF64` LU with a reason). `1`/`auto`/`0`. |
+| `BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS` | `auto` on Metal and CPU, `off` on CUDA/ROCm | With refinement and flux elimination: form the elimination's `B_q W` products in Float32 inside the factored copy and apply them in Float64 in each residual, instead of a ComplexF64 product per frequency. `0` adds them to the Float64 matrix as before. |
+| `BLAB_COUPLED_DENSE_LU` | `auto` | Float32 LU of the refined solve: `auto` uses the blocked LU (Accelerate `cgemm` trailing updates) when Accelerate is present and the matrix is wider than one panel, `blocked` always above one panel, `lapack` Julia's `lu!`. `lapack` with `BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS=0` restores the earlier dense path exactly. |
+| `BLAB_COUPLED_DENSE_LU_PANEL` | `512` | Panel width of the blocked LU. |
 | `BLAB_COUPLED_DENSE_FLOAT64` | `off` | Coupled Float32 solves: plain `ComplexF64` dense LU instead (refinement takes precedence when both are on). |
 | `BLAB_COUPLED_FEM_FLOAT64` | `auto` on Metal, `off` elsewhere | Coupled Float32 solves: assemble the FEM stiffness, mass and bulk-loss matrices in `Float64`. |
 | `BLAB_COUPLED_TRANSDUCER_CONDENSATION` | `auto` on Metal and CPU, `off` on CUDA/ROCm | See [Coupled condensed optimizations on Metal](#coupled-condensed-optimizations-on-metal). `1`/`auto`/`0`. |
@@ -855,6 +858,7 @@ Normal application use does not require these environment variables.
 | `BLAB_COUPLED_DEMAND_RECONSTRUCTION` | `auto` on Metal and CPU, `off` on CUDA/ROCm | As above. |
 | `BLAB_COUPLED_FEM_SOLVER` | `mumps` on Metal, `umfpack` elsewhere | `umfpack` or `mumps`. |
 | `BLAB_MUMPS_BLAS` | `auto` | LP64 BLAS behind MUMPS: `auto` is Apple Accelerate on Apple Silicon and `OpenBLAS32_jll` elsewhere; `accelerate` or `openblas` asks for one. |
+| `BLAB_MUMPS_NO_PIVOTING` | `1` | MUMPS factorization without threshold pivoting (`CNTL(1)=0`); a factorization that meets a zero pivot is redone with MUMPS's default threshold. `0` restores the pivoted factorization. |
 | `BLAB_MUMPS_THREADS` / `BLAB_MUMPS_SOLVE_THREADS` | `4` / `1` | OpenBLAS threads for the MUMPS factorization and solve phases (Accelerate schedules its own). |
 | `BLAB_SCHUR_BLOCK` | unset | Coupled solves: pins the Schur complement right-hand-side block width, bypassing the thread-count balancing. For measurement only. |
 | `BLAB_BEAT_FUSED_BM` | `1` | Set to `0` to assemble the four operators and combine them on the host for exterior solves. Exterior `host_staged` assembly and the `host` singular mode take the four-operator path. Condensed coupled solves use `BLAB_METAL_COUPLED_BEM_ASSEMBLY`. |
