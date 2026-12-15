@@ -124,6 +124,42 @@ function _release_metal_fused_gather_tables!(cache::MetalRegularAssemblyCache)
     return nothing
 end
 
+# Pair scratch (up to BLAB_METAL_GATHER_BUDGET_MB) is kept between assemblies, because the kernels run
+# slower into a new buffer than into one they have written before. An assembly owns its buffer while it
+# runs and hands it back once its GPU work has finished, so concurrent assemblies never share one. At most
+# one spare is kept in the process, whatever the number of geometry caches (one per quadrature order), and
+# releasing any geometry cache frees it. The direct pass writes every pair block before a gather reads it,
+# so the old contents do not matter.
+const _metal_spare_pair_scratch = Ref{Any}(nothing)
+const _metal_pair_scratch_lock = ReentrantLock()
+
+function _swap_metal_spare_pair_scratch!(next)
+    return lock(_metal_pair_scratch_lock) do
+        previous = _metal_spare_pair_scratch[]
+        _metal_spare_pair_scratch[] = next
+        previous
+    end
+end
+
+function _take_metal_pair_scratch(cache::MetalRegularAssemblyCache, tables::MetalFusedGatherTables)
+    count = _METAL_FUSED_COMPONENTS * length(cache.element_indices) * tables.chunk_size
+    spare = _swap_metal_spare_pair_scratch!(nothing)
+    if spare !== nothing
+        length(spare) == count && return spare
+        Metal.unsafe_free!(spare)
+    end
+    return MtlArray{Float32}(undef, count)
+end
+
+# Only for a buffer no queued GPU work still uses.
+function _return_metal_pair_scratch!(blocks)
+    previous = _swap_metal_spare_pair_scratch!(blocks)
+    previous === nothing || Metal.unsafe_free!(previous)
+    return nothing
+end
+
+_release_metal_spare_pair_scratch!() = _return_metal_pair_scratch!(nothing)
+
 # The fused pair kernel (`_metal_fused_pair_blocks_kernel!` in BeatEngineMetalFusedKernels.jl)
 # forms the same algebra as `burton_miller_neumann_matrices`,
 # per pair and inside the accumulation:
@@ -671,8 +707,8 @@ function assemble_burton_miller_neumann_system_metal(
             # identity contributions are added; only lhs and rhs_partial add
             # into their initial contents and therefore require zero-fill.
             rhs = MtlArray{Complex{T},2,storage}(undef, p1_count, drive_count)
-            # Pair scratch belongs to this assembly, never to the shared geometry cache.
-            blocks = MtlArray{Float32}(undef, _METAL_FUSED_COMPONENTS * length(device_cache.element_indices) * tables.chunk_size)
+            # Pair scratch belongs to this assembly while it runs, never to the shared geometry cache.
+            blocks = _take_metal_pair_scratch(device_cache, tables)
             rhs_partial = Metal.zeros(Complex{T}, p1_count, tables.chunk_size, drive_count)
             Metal.synchronize()
         end
@@ -792,7 +828,7 @@ function assemble_burton_miller_neumann_system_metal(
             assembly_mode=:metal_fused_burton_miller,
         )
     finally
-        blocks === nothing || Metal.unsafe_free!(blocks)
+        blocks === nothing || (succeeded ? _return_metal_pair_scratch!(blocks) : Metal.unsafe_free!(blocks))
         rhs_partial === nothing || Metal.unsafe_free!(rhs_partial)
         owns_q && Metal.unsafe_free!(d_q)
         owns_identity_cache && release_metal_fused_identity_cache!(identity_cache)

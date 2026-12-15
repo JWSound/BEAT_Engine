@@ -283,10 +283,10 @@ function assemble_coupled_burton_miller_metal(
     succeeded = false
     try
         storage = metal_operator_storage_mode()
-        # Pair buffer for one gather chunk (24 floats per pair); the gather tables no longer own it.
+        # Pair buffer for one gather chunk (24 floats per pair), owned by this assembly while it runs.
         if !isempty(cache.element_indices)
             tables = _metal_fused_gather_tables(cache)
-            blocks = MtlArray{Float32}(undef, _METAL_FUSED_COMPONENTS * length(cache.element_indices) * tables.chunk_size)
+            blocks = _take_metal_pair_scratch(cache, tables)
         end
         a = Metal.zeros(Complex{T}, prepared.p1.global_dof_count, prepared.p1.global_dof_count; storage=storage)
         c = Metal.zeros(Complex{T}, prepared.p1.global_dof_count, prepared.dp0.global_dof_count; storage=storage)
@@ -324,7 +324,7 @@ function assemble_coupled_burton_miller_metal(
     finally
         Metal.synchronize()
         owns_identity && release_metal_coupled_identity_cache!(identity_cache)
-        blocks === nothing || Metal.unsafe_free!(blocks)
+        blocks === nothing || (succeeded ? _return_metal_pair_scratch!(blocks) : Metal.unsafe_free!(blocks))
         if !succeeded
             a === nothing || Metal.unsafe_free!(a)
             c === nothing || Metal.unsafe_free!(c)

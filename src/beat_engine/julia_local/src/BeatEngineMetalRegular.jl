@@ -255,5 +255,6 @@ function release_metal_regular_assembly_cache!(cache::MetalRegularAssemblyCache)
     _release_metal_gather_tables!(cache)
     _release_metal_fused_gather_tables!(cache)
     _release_metal_packed_pair_tables!(cache)
+    _release_metal_spare_pair_scratch!()
     return nothing
 end

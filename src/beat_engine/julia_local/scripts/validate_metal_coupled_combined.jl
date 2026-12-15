@@ -53,7 +53,14 @@ function check_matrices(mesh, prepared, k, singular_order)
         host_operators = metal_host_operators(operators)
         a, rhs = burton_miller_neumann_matrices(host_operators,
             prepared.identity_p1_p1, prepared.identity_p1_dp0, k)
+        # A spare pair buffer's old contents must not reach the result.
+        warm = BeatEngineCore.assemble_coupled_burton_miller_metal(mesh, prepared, k)
+        BeatEngineCore.release_metal_coupled_burton_miller!(warm)
+        spare = BeatEngineCore._metal_spare_pair_scratch[]
+        fill!(spare, NaN32)
+        BeatEngineCore.METAL_MODULE.synchronize()
         combined = BeatEngineCore.assemble_coupled_burton_miller_metal(mesh, prepared, k)
+        BeatEngineCore._metal_spare_pair_scratch[] === spare || error("pair scratch was not reused")
         host = BeatEngineCore.metal_host_coupled_burton_miller(combined)
         check("A", a, host.a)
         check("C", -rhs, host.c)
