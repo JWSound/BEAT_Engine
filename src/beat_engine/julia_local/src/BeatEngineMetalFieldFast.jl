@@ -514,6 +514,14 @@ function evaluate_galerkin_field_metal_outputs(point_sets, pressure, neumann, k:
     end
 end
 
+# A shared-memory copy of `values`. `MtlArray(values)` fills a private buffer with a GPU copy and
+# waits for it: beside another task's dense LU each such wait took about 30 ms.
+function _metal_shared_copy(values::AbstractArray{T,N}) where {T,N}
+    buffer = Metal.MtlArray{T,N,Metal.SharedStorage}(undef, size(values))
+    copyto!(unsafe_wrap(Array, buffer), values)
+    return buffer
+end
+
 function _metal_fast_field_pass(eval_points, pressures, neumanns, k::Float32, cache::MetalFieldEvaluationCache)
     nd = length(pressures)
     1 <= nd <= _METAL_FIELD_PASS_DRIVES || throw(ArgumentError("A field pass takes 1 to $(_METAL_FIELD_PASS_DRIVES) drives."))
@@ -528,15 +536,15 @@ function _metal_fast_field_pass(eval_points, pressures, neumanns, k::Float32, ca
     d_eval_points = d_weights4 = d_partials = d_potentials = nothing
     synchronized = false
     try
-        d_eval_points = MtlArray(_metal_eval_point_arrays(eval_points, Float32))
+        d_eval_points = _metal_shared_copy(_metal_eval_point_arrays(eval_points, Float32))
         d_weights4 = MtlArray{_MetalFloat4}(undef, source_count * width)
         # Every pass is `width` drives wide, so one kernel specialization serves every drive
         # count. Unused slots repeat the last drive's weights; their sums are discarded, and
         # each drive's sum uses only its own accumulators.
         for d in 1:width
             if d <= nd
-                d_pressure = MtlArray(ComplexF32.(pressures[d]))
-                d_neumann = MtlArray(ComplexF32.(neumanns[d]))
+                d_pressure = _metal_shared_copy(ComplexF32.(pressures[d]))
+                d_neumann = _metal_shared_copy(ComplexF32.(neumanns[d]))
                 push!(uploads, d_pressure, d_neumann)
             end
             _metal_launch(
@@ -547,11 +555,13 @@ function _metal_fast_field_pass(eval_points, pressures, neumanns, k::Float32, ca
                 groupsize=groupsize,
             )
         end
-        d_partials = MtlArray{ComplexF32}(undef, point_count * chunk_count * width)
+        shared(count) = Metal.MtlVector{ComplexF32,Metal.SharedStorage}(undef, count)
+        d_partials = chunk_count == 1 ? shared(point_count * width) :
+                     MtlArray{ComplexF32}(undef, point_count * chunk_count * width)
         # With one chunk the field kernel's partials are the potentials, laid out drive-major as
         # below. Reducing them onto +0 would differ from evaluate_galerkin_field_metal for a
         # negative zero, so the reduction runs only for several chunks, as it does there.
-        d_potentials = chunk_count == 1 ? d_partials : MtlArray{ComplexF32}(undef, point_count * width)
+        d_potentials = chunk_count == 1 ? d_partials : shared(point_count * width)
         _metal_launch(
             _metal_fast_field_kernel!,
             point_count * chunk_count,
@@ -569,7 +579,7 @@ function _metal_fast_field_pass(eval_points, pressures, neumanns, k::Float32, ca
         end
         Metal.synchronize()
         synchronized = true
-        host = Array(d_potentials)
+        host = unsafe_wrap(Array, d_potentials)
         return [host[(d - 1) * point_count + 1:d * point_count] for d in 1:nd]
     finally
         # A failed allocation or launch may follow already committed GPU work.
