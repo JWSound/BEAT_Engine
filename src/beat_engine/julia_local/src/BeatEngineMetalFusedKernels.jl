@@ -139,6 +139,135 @@ function _metal_fused_pair_blocks_kernel!(
     return nothing
 end
 
+# The direct pair and its symmetry images in one pass (the coupled path). `images` is a Val tuple of
+# (sign x, sign y, sign z, determinant) per transform, the identity first, so the signs fold into the
+# arithmetic. Everything the transforms share is applied once to their sum: the test basis, the curl
+# products (the images only flip axes, so their Green's function sums are kept per axis), and the
+# write. `skipped` transforms, the singular pairs, add nothing.
+@inline _metal_image_pair_terms(sums, context, ::Val{0}, ::Val{IMAGES}, points, rc, rv) where {IMAGES} = sums
+@inline function _metal_image_pair_terms(sums, context, ::Val{I}, images::Val{IMAGES}, points, rc, rv) where {I,IMAGES}
+    sums = _metal_image_pair_terms(sums, context, Val(I - 1), images, points, rc, rv)
+    x, y, z, scale, k, inverse_k, test_normal, trial_normal, skipped = context
+    skipped[I] && return sums
+    sx, sy, sz, determinant = IMAGES[I]
+    s_re, s_im, a_re, a_im, u_re, u_im, g_re, g_im = sums
+    z3 = zero(SVector{3,Float32})
+    nx, ny, nz = sx * trial_normal[1], sy * trial_normal[2], sz * trial_normal[3]
+    t_re, t_im, ta_re, ta_im, d_re, d_im, h_re, h_im = _metal_image_trial_fold(
+        (0.0f0, 0.0f0, 0.0f0, 0.0f0, z3, z3, z3, z3),
+        (x, y, z, scale, k, test_normal, (nx, ny, nz), (sx, sy, sz)), rv, points, rc, rv)
+    curl_scale = k * (test_normal[1] * nx + test_normal[2] * ny + test_normal[3] * nz)
+    axes = SVector(determinant * sx, determinant * sy, determinant * sz)
+    return (s_re + t_re, s_im + t_im, a_re + ta_re, a_im + ta_im,
+        u_re - d_re + curl_scale * h_im, u_im - d_im - curl_scale * h_re,
+        g_re + axes * t_re, g_im + axes * t_im)
+end
+
+@inline _metal_image_trial_fold(acc, context, ::Val{0}, points, rc, ::Val{R}) where {R} = acc
+@inline function _metal_image_trial_fold(acc, context, ::Val{Q}, points, rc, rv::Val{R}) where {Q,R}
+    acc = _metal_image_trial_fold(acc, context, Val(Q - 1), points, rc, rv)
+    s_re, s_im, a_re, a_im, d_re, d_im, h_re, h_im = acc
+    x, y, z, scale, k, tn, rn, signs = context
+    xi = _metal_rule_xi(rc, rv, Q)
+    eta = _metal_rule_eta(rc, rv, Q)
+    p = points[Q]
+    Base.@fastmath begin
+        dx = p[1].value * signs[1] - x
+        dy = p[2].value * signs[2] - y
+        dz = p[3].value * signs[3] - z
+        radius2 = dx * dx + dy * dy + dz * dz
+        # Coincident points add nothing, as a factor instead of a branch.
+        inv_radius = _metal_fast_rsqrt(max(radius2, floatmin(Float32)))
+        phase = k * (radius2 * inv_radius)
+        green_scale = ifelse(radius2 > 0.0f0, inv_radius * (scale * _metal_rule_w(rc, rv, Q)), 0.0f0)
+        green_re = _metal_fast_cos(phase) * green_scale
+        green_im = _metal_fast_sin(phase) * green_scale
+        grad_re = (-green_re * inv_radius - green_im * k) * inv_radius
+        grad_im = (green_re * k - green_im * inv_radius) * inv_radius
+        test_dot = -(dx * tn[1] + dy * tn[2] + dz * tn[3])
+        trial_dot = dx * rn[1] + dy * rn[2] + dz * rn[3]
+        rb = SVector(1.0f0 - xi - eta, xi, eta)
+        return (s_re + green_re, s_im + green_im, a_re + grad_re * test_dot, a_im + grad_im * test_dot,
+            d_re + rb * (grad_re * trial_dot), d_im + rb * (grad_im * trial_dot),
+            h_re + rb * green_re, h_im + rb * green_im)
+    end
+end
+
+function _metal_coupled_image_blocks_kernel!(
+    blocks, points4, normals4, areas, curls4, faces, elements, rule_points, rule_weights,
+    element_count::Int32, chunk_start::Int32, chunk_count::Int32, pair_stride::Int32,
+    k::Float32, inverse_k::Float32, face_count::Int32, rc, rv::Val{R}, images::Val{IMAGES},
+    offsets1, trials1, offsets2, trials2, offsets3, trials3, offsets4, trials4,
+) where {R,IMAGES}
+    position = thread_position_in_grid_2d()
+    test_position = Int32(position.x)
+    trial_local = Int32(position.y)
+    (test_position > element_count || trial_local > chunk_count) && return nothing
+    @inbounds begin
+        test_index = Int32(elements[test_position])
+        trial_index = Int32(elements[chunk_start+trial_local-Int32(1)])
+        base = test_position + element_count * (trial_local - Int32(1))
+        count = length(IMAGES)
+        skipped = (
+            _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets1, trials1, Int32(0)),
+            count >= 2 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets2, trials2, Int32(1)),
+            count >= 3 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets3, trials3, Int32(1)),
+            count >= 4 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets4, trials4, Int32(1)),
+        )
+        tn, rn = normals4[test_index], normals4[trial_index]
+        test_normal = (tn[1].value, tn[2].value, tn[3].value)
+        trial_normal = (rn[1].value, rn[2].value, rn[3].value)
+        jac_scale = 4.0f0 * 0.07957747154594767f0 * areas[test_index] * areas[trial_index]
+        points = _metal_load_points(points4, (trial_index - Int32(1)) * Int32(R), rv)
+        z3 = zero(SVector{3,Float32})
+        lhs_re = lhs_im = zero(SVector{9,Float32})
+        rhs_re = rhs_im = g_re = g_im = z3
+        test_q = Int32(1)
+        while test_q <= Int32(R)
+            xi, eta = rule_points[test_q], rule_points[test_q+Int32(R)]
+            p = points4[(test_index-Int32(1))*Int32(R)+test_q]
+            context = (p[1].value, p[2].value, p[3].value, rule_weights[test_q] * jac_scale, k, inverse_k,
+                test_normal, trial_normal, skipped)
+            s_re, s_im, a_re, a_im, u_re, u_im, g_re, g_im = _metal_image_pair_terms(
+                (0.0f0, 0.0f0, 0.0f0, 0.0f0, z3, z3, g_re, g_im), context, Val(length(IMAGES)), images, points, rc, rv)
+            basis = SVector(1.0f0 - xi - eta, xi, eta)
+            rhs_re += basis * (-s_re + inverse_k * a_im)
+            rhs_im += basis * (-s_im - inverse_k * a_re)
+            lhs_re += vcat(basis * u_re[1], basis * u_re[2], basis * u_re[3])
+            lhs_im += vcat(basis * u_im[1], basis * u_im[2], basis * u_im[3])
+            test_q += Int32(1)
+        end
+        g_re *= inverse_k
+        g_im *= inverse_k
+        test_row, trial_row = (test_index - Int32(1)) * Int32(3), (trial_index - Int32(1)) * Int32(3)
+        t1, t2, t3 = curls4[test_row+Int32(1)], curls4[test_row+Int32(2)], curls4[test_row+Int32(3)]
+        column = Int32(0)
+        while column < Int32(3)
+            r = curls4[trial_row+column+Int32(1)]
+            w_re = SVector(r[1].value * g_re[1], r[2].value * g_re[2], r[3].value * g_re[3])
+            w_im = SVector(r[1].value * g_im[1], r[2].value * g_im[2], r[3].value * g_im[3])
+            first = Int32(3) * column
+            _metal_store_curl_row!(blocks, base, pair_stride, first, t1, w_re, w_im, lhs_re[first+Int32(1)], lhs_im[first+Int32(1)])
+            _metal_store_curl_row!(blocks, base, pair_stride, first + Int32(1), t2, w_re, w_im, lhs_re[first+Int32(2)], lhs_im[first+Int32(2)])
+            _metal_store_curl_row!(blocks, base, pair_stride, first + Int32(2), t3, w_re, w_im, lhs_re[first+Int32(3)], lhs_im[first+Int32(3)])
+            column += Int32(1)
+        end
+        _metal_store_block!(blocks, base, pair_stride, Int32(18), rhs_re)
+        _metal_store_block!(blocks, base, pair_stride, Int32(21), rhs_im)
+    end
+    return nothing
+end
+
+@inline _metal_load_points(points4, offset, ::Val{R}) where {R} = ntuple(q -> (@inbounds points4[offset+Int32(q)]), Val(R))
+
+@inline function _metal_store_curl_row!(blocks, base, stride, component, t, w_re, w_im, re, im)
+    @inbounds begin
+        blocks[base+component*stride] = re - (t[1].value * w_im[1] + t[2].value * w_im[2] + t[3].value * w_im[3])
+        blocks[base+(component+Int32(9))*stride] = im + (t[1].value * w_re[1] + t[2].value * w_re[2] + t[3].value * w_re[3])
+    end
+    return nothing
+end
+
 @inline function _metal_add_block!(blocks, base::Int32, stride::Int32, offset::Int32, values::SVector{N,T}) where {N,T}
     i = 1
     while i <= N

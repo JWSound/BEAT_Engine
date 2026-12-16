@@ -59,24 +59,9 @@ function _launch_metal_coupled_pair_kernels!(lhs, rhs_operator, blocks, cache::M
     for chunk in 1:tables.chunk_count
         chunk_start = (chunk - 1) * chunk_size + 1
         chunk_count = min(chunk_size, element_count - chunk_start + 1)
-        # The direct pass writes every pair block of the chunk; each symmetry image adds its own
-        # pairs to them. The gathers take no transform, so they run once per chunk on the sum
-        # instead of once per transform.
-        _launch_metal_coupled_pair_blocks!(
-            blocks, cache, k, chunk_start, chunk_count, cache.vertex_offsets, cache.incident_elements, Int32(0),
-            one(T), one(T), one(T), one(T), one(T), one(T), Val(false),
-        )
-        for (transform, image_cache) in zip(cache.image_transforms, cache.image_singular_caches)
-            _launch_metal_coupled_pair_blocks!(
-                blocks, cache, k, chunk_start, chunk_count, image_cache.pair_offsets, image_cache.trial_indices,
-                Int32(1),
-                T(transform.signs[1]), T(transform.signs[2]), T(transform.signs[3]),
-                T(transform.determinant * transform.signs[1]),
-                T(transform.determinant * transform.signs[2]),
-                T(transform.determinant * transform.signs[3]),
-                Val(true),
-            )
-        end
+        # One launch writes every pair block of the chunk, summed over the direct pair and its
+        # symmetry images. The gathers take no transform.
+        _launch_metal_coupled_pair_blocks!(blocks, cache, k, chunk_start, chunk_count)
         stamp = _metal_gather_stage!("fused_pairs", timed, stamp)
         _metal_launch(
             _metal_coupled_flux_gather_kernel!,
@@ -123,38 +108,27 @@ function _launch_metal_coupled_pair_kernels!(lhs, rhs_operator, blocks, cache::M
     return nothing
 end
 
-# One transform's pair blocks for one chunk: written (`Val(false)`, the direct pass) or added
-# (`Val(true)`, symmetry images). A pair the transform skips keeps what the blocks hold.
-function _launch_metal_coupled_pair_blocks!(
-    blocks,
-    cache::MetalRegularAssemblyCache,
-    k,
-    chunk_start::Int,
-    chunk_count::Int,
-    pair_offsets,
-    singular_trial_indices,
-    skip_mode,
-    trial_sign_x,
-    trial_sign_y,
-    trial_sign_z,
-    trial_curl_sign_x,
-    trial_curl_sign_y,
-    trial_curl_sign_z,
-    accumulate::Val,
-)
+# The pair blocks of one chunk, the direct pass and every symmetry image summed.
+function _launch_metal_coupled_pair_blocks!(blocks, cache::MetalRegularAssemblyCache, k, chunk_start::Int, chunk_count::Int)
     element_count = length(cache.element_indices)
     tables = _metal_fused_gather_tables(cache)
     packed = _metal_packed_pair_tables_for(cache)
     pair_stride = Int32(element_count * tables.chunk_size)
     tile_x, tile_y = _metal_atomic_tile()
-    Metal.@metal threads=(tile_x, tile_y) groups=(cld(element_count, tile_x), cld(chunk_count, tile_y)) _metal_fused_pair_blocks_kernel!(
+    image_signs = [Float32.((t.signs[1], t.signs[2], t.signs[3], t.determinant)) for t in cache.image_transforms]
+    length(image_signs) <= 3 || error("The coupled pair kernel takes at most three symmetry images.")
+    images = Val(((1.0f0, 1.0f0, 1.0f0, 1.0f0), image_signs...))
+    skips = Any[(cache.vertex_offsets, cache.incident_elements)]
+    append!(skips, ((c.pair_offsets, c.trial_indices) for c in cache.image_singular_caches))
+    while length(skips) < 4
+        push!(skips, first(skips))   # never read: the kernel stops at its image count
+    end
+    Metal.@metal threads=(tile_x, tile_y) groups=(cld(element_count, tile_x), cld(chunk_count, tile_y)) _metal_coupled_image_blocks_kernel!(
         blocks, packed.points4, packed.normals4, cache.areas, packed.curls4, cache.faces, tables.elements,
         cache.rule_points, cache.rule_weights,
         Int32(element_count), Int32(chunk_start), Int32(chunk_count), pair_stride,
-        k, inv(k), Int32(cache.face_count), Val(packed.rule), Val(cache.rule_count),
-        pair_offsets, singular_trial_indices, skip_mode,
-        trial_sign_x, trial_sign_y, trial_sign_z, trial_curl_sign_x, trial_curl_sign_y, trial_curl_sign_z,
-        accumulate,
+        k, inv(k), Int32(cache.face_count), Val(packed.rule), Val(cache.rule_count), images,
+        skips[1]..., skips[2]..., skips[3]..., skips[4]...,
     )
     return nothing
 end
