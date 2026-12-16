@@ -6,15 +6,15 @@ const METAL_URGENT_LOCK = Threads.Condition()
 const METAL_URGENT_COUNT = Ref(0)
 
 """
-    metal_urgent(f)
+    metal_urgent(f, args...; kwargs...)
 
-Run `f`, which launches GPU work and waits for it, ahead of assemblies that `metal_give_way`.
+Run `f(args...; kwargs...)`, which launches GPU work and waits for it, ahead of assemblies that `metal_give_way`.
 `f` must not wait for such an assembly.
 """
-function metal_urgent(f)
+function metal_urgent(f, args...; kwargs...)
     @lock METAL_URGENT_LOCK METAL_URGENT_COUNT[] += 1
     try
-        return f()
+        return f(args...; kwargs...)
     finally
         @lock METAL_URGENT_LOCK begin
             METAL_URGENT_COUNT[] -= 1

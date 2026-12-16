@@ -46,8 +46,11 @@ end
 function _metal_patch_chunk_patches(element_count::Int)
     budget = parse(Float64, get(ENV, "BLAB_METAL_GATHER_BUDGET_MB", "512")) * 1e6
     patch_count = cld(element_count, METAL_PATCH)
-    limit = min(budget / (patch_count * METAL_PATCH_BLOCK * sizeof(Float32)), typemax(Int32) ÷ (patch_count * METAL_PATCH_BLOCK))
-    return clamp(floor(Int, limit), 1, patch_count)
+    override = strip(get(ENV, "BLAB_METAL_GATHER_CHUNK", ""))
+    wanted = isempty(override) ? budget / (patch_count * METAL_PATCH_BLOCK * sizeof(Float32)) :
+             cld(parse(Int, override), METAL_PATCH)
+    # The kernels index the pair buffer with Int32.
+    return clamp(floor(Int, min(wanted, typemax(Int32) ÷ (patch_count * METAL_PATCH_BLOCK))), 1, patch_count)
 end
 
 # Patch pairs with a singular pair, one bit per transform. Only these look their pairs up one by one.

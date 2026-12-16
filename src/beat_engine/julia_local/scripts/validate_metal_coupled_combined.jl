@@ -89,12 +89,27 @@ end
 function check_plane_meshes(singular_order)
     mesh = BoundaryMesh(SVector{3,Float32}[(0,0,0),(.06,0,0),(0,.05,0),(0,0,.04)],
         [(1,3,2),(1,2,4),(1,4,3),(2,3,4)], ones(Int, 4))
+    check_chunks(mesh, sparse(Float32[1 0; 0 -1; .3 .7; 0 0]), (:off, :x, :xy), (1, 2), singular_order, ("1", "3"))
+end
+
+# Several patches per mesh, so the coupled assembly runs in several chunks (16 elements a patch).
+function check_patch_chunks(singular_order)
+    for symmetry in (:off, :x, :xy)
+        bem = fixture_arm(symmetry)[2]
+        faces = length(bem.faces)
+        faces > 64 || error("the fixture no longer spans several chunks")
+        flux = sparse(1:faces, mod1.(1:faces, 2), Float32[sin(i) for i in 1:faces])
+        check_chunks(bem, flux, (symmetry,), (1,), singular_order, ("16", "48"))
+    end
+end
+
+function check_chunks(mesh, bem_flux, symmetries, orders, singular_order, chunks)
     p1, dp0 = build_p1_space(mesh), build_dp0_space(mesh)
-    for symmetry in (:off, :x, :xy), order in (1, 2)
+    for symmetry in symmetries, order in orders
         validate_symmetry_fundamental_domain!(mesh, symmetry)
         rule = triangle_rule(Float32, order)
         sc = build_singular_correction_cache(mesh, singular_order)
-        for (storage, chunk, parts) in (("shared", "1", "1"), ("private", "3", "4"))
+        for (storage, chunk, parts) in (("shared", chunks[1], "1"), ("private", chunks[2], "4"))
             withenv("BLAB_METAL_OPERATOR_STORAGE" => storage, "BLAB_METAL_GATHER_CHUNK" => chunk,
                     "BLAB_METAL_SINGULAR_PARTS" => parts) do
                 dc = build_metal_regular_assembly_cache(mesh, p1, dp0, rule;
@@ -105,11 +120,11 @@ function check_plane_meshes(singular_order)
                     singular_cache=sc, device_singular_cache=dsc, symmetry_mode=symmetry,
                     identity_p1_p1=assemble_l2_identity_matrix(mesh, p1, dp0, identity_rule, :p1, :p1; symmetry_mode=symmetry),
                     identity_p1_dp0=assemble_l2_identity_matrix(mesh, p1, dp0, identity_rule, :p1, :dp0; symmetry_mode=symmetry),
-                    interface_operators=(bem_flux=sparse(Float32[1 0; 0 -1; .3 .7; 0 0]),))
+                    interface_operators=(bem_flux=bem_flux,))
                 try
                     for convention in (NEGATIVE_TIME_PHASOR, POSITIVE_TIME_PHASOR)
                         with_phasor_convention(convention) do
-                            println("plane mesh $symmetry $convention q$order $storage chunk=$chunk parts=$parts")
+                            println("$(length(mesh.faces)) faces $symmetry $convention q$order $storage chunk=$chunk parts=$parts")
                             check_matrices(mesh, prepared, 7f0, singular_order)
                         end
                     end
@@ -217,6 +232,7 @@ function main()
     withenv("BLAB_METAL_ASSEMBLY_MODE" => "native", "BLAB_METAL_REGULAR_KERNEL_MODE" => "pair_gather",
             "BLAB_METAL_SINGULAR_MODE" => "native", "BLAB_METAL_SINGULAR_WRITEBACK" => "gather") do
         check_plane_meshes(singular_order)
+        check_patch_chunks(singular_order)
         for symmetry in (:off, :x, :xy)
             fem, bem = fixture_arm(symmetry)
             mapping = build_conforming_interface_map(fem, bem, physical_tag(fem, 2, "Interface"), 2)

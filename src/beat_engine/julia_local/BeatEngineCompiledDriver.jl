@@ -3243,7 +3243,7 @@ function solve_request_impl(request; event_mode=false)
     pipeline_candidate = use_condensed_solver && coupled_cache !== nothing && length(pipeline_frequencies) > 1
     # BLAB_COUPLED_FEM_LANE (`coupled_fem_lane_plan`): frequency i+1's build runs as a task beside
     # frequency i. The task is queued when the main loop reaches frequency i (at frequency 1, once
-    # its build has returned), so at most two coupled systems are alive. When frequency i's solve
+    # its build has returned), so at most two dense coupled matrices are alive. When frequency i's solve
     # leaves the FEM factorization alone (`condensed_solve_skips_fem_factor`, MUMPS condensation)
     # the build is split: it starts once frequency i's FEM stage is done and its dense part waits
     # for frequency i's solve. Otherwise it starts when frequency i's solve returns, as nothing
@@ -3253,10 +3253,14 @@ function solve_request_impl(request; event_mode=false)
     # keep the sequential order.
     # BLAB_COUPLED_FEM_LANE_DEPTH builds (default 2) run ahead, so a fast main loop does not wait for a
     # FEM stage that could have started earlier. Only their FEM stages overlap: a build's dense part
-    # waits for the solve before it, so there are still at most two coupled systems.
+    # waits for the solve before it, so there are still at most two dense coupled matrices. A waiting
+    # build holds its BEM blocks, the replay's LU and its Schur blocks (`lane_in_flight_matrices`).
     lane_builds = Dict{Int,Task}()
     lane_depth = parse(Int, get(ENV, "BLAB_COUPLED_FEM_LANE_DEPTH", "2"))
     lane_depth in 1:4 || error("BLAB_COUPLED_FEM_LANE_DEPTH must be 1 through 4.")
+    # In ComplexF64 matrices of the coupled order: the next system's matrix, LU and residual copy, and
+    # at most two for each build waiting behind it.
+    lane_in_flight_matrices = 3 + 2 * (lane_depth - 1)
     lane_plan = nothing
     lane_frequency_count = length(request["frequencies_hz"])
     # Written by the build that owns the index and read after it is joined, so no lock.
@@ -3458,7 +3462,7 @@ function solve_request_impl(request; event_mode=false)
                     nothing;
                     remaining_frequencies=lane_frequency_count - frequency_index,
                     bem_backend=bem_backend,
-                    in_flight_bytes=3 * sizeof(ComplexF64) * dense_system_rows^2,
+                    in_flight_bytes=lane_in_flight_matrices * sizeof(ComplexF64) * dense_system_rows^2,
                     available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
                     eligible=lane_eligible,
                 )
@@ -4159,8 +4163,7 @@ function solve_request_impl(request; event_mode=false)
                         lane_timings;
                         remaining_frequencies=lane_frequency_count - frequency_index,
                         bem_backend=bem_backend,
-                        # One more coupled system: the dense matrix, its LU and the residual copy.
-                        in_flight_bytes=3 * sizeof(ComplexF64) * dense_system_rows^2,
+                        in_flight_bytes=lane_in_flight_matrices * sizeof(ComplexF64) * dense_system_rows^2,
                         available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
                         eligible=lane_eligible,
                     )

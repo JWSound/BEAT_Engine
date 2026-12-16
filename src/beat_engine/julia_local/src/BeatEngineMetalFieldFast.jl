@@ -279,9 +279,8 @@ function evaluate_galerkin_field_metal_multi(eval_points, mesh::BoundaryMesh{T},
     while first_drive <= drive_count
         last_drive = min(drive_count, first_drive + _METAL_FIELD_PASS_DRIVES - 1)
         drives = first_drive:last_drive
-        results[drives] = metal_urgent() do
-            _metal_fast_field_pass(eval_points, pressures[drives], neumanns[drives], Float32(k), cache)
-        end
+        results[drives] = metal_urgent(_metal_fast_field_pass, eval_points, pressures[drives], neumanns[drives],
+                                       Float32(k), cache)
         first_drive = last_drive + 1
     end
     return results
@@ -451,6 +450,12 @@ function release_metal_field_output_points!(points::MetalFieldOutputPoints)
     return nothing
 end
 
+function _metal_field_outputs_pass!(args...)
+    _metal_fast_field_outputs!(args...)
+    Metal.synchronize()
+    return nothing
+end
+
 """
     evaluate_galerkin_field_metal_outputs(point_sets, pressure, neumann, k, cache; point_cache=nothing)
 
@@ -490,9 +495,8 @@ function evaluate_galerkin_field_metal_outputs(point_sets, pressure, neumann, k:
         # field kernel (chunks == 1) or the batched reducer writes every potential.
         d_partials = MtlArray{ComplexF32}(undef, partial_count)
         d_potentials = MtlArray{ComplexF32}(undef, point_count)
-        _metal_fast_field_outputs!(d_potentials, d_partials, point_cache.device_points, d_weights4,
+        metal_urgent(_metal_field_outputs_pass!, d_potentials, d_partials, point_cache.device_points, d_weights4,
             d_pressure, d_neumann, partition, k, cache)
-        Metal.synchronize()
         synchronized = true
         host = Array(d_potentials)
         results = Vector{Vector{ComplexF32}}(undef, length(point_counts))
