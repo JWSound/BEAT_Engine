@@ -1686,6 +1686,8 @@ function _rocm_coupled_bem_blocks(args...; kwargs...)
     return _accelerator_coupled_bem_blocks(amdgpu, amdgpu.ROCArray, args...; kwargs...)
 end
 
+include("BeatEngineCudaExteriorCache.jl")
+
 function _build_cuda_fem_condensation_fresh(
     fem_system::SparseMatrixCSC{Complex{T}},
     interface_operators::InterfaceOperators{T},
@@ -1794,6 +1796,7 @@ function _build_cuda_fem_condensation(
     interface_operators::InterfaceOperators{T},
     retained_vertices;
     analysis_cache=nothing,
+    layout=nothing,
 ) where {T<:AbstractFloat}
     isnothing(analysis_cache) && return _build_cuda_fem_condensation_fresh(
         fem_system, interface_operators, retained_vertices,
@@ -1840,9 +1843,13 @@ function _build_cuda_fem_condensation(
         try
             # Use the existing CSR conversion to preserve its exact value order.
             # Keep the matrix descriptor and its GPU pointers stable across calls.
-            permutation = condensation.permutation
-            device_values = cuda.CUSPARSE.CuSparseMatrixCSR(fem_system[permutation, permutation])
-            copyto!(condensation.device_system.nzVal, device_values.nzVal)
+            if layout === nothing
+                permutation = condensation.permutation
+                device_values = cuda.CUSPARSE.CuSparseMatrixCSR(fem_system[permutation, permutation])
+                copyto!(condensation.device_system.nzVal, device_values.nzVal)
+            else
+                update_screening_csr!(layout, condensation)
+            end
             device_rhs = cuda.zeros(Complex{T}, size(fem_system, 1))
             device_solution = similar(device_rhs)
             factorization_started = time_ns()
@@ -2261,6 +2268,8 @@ function build_coupled_system(
     coupled_bem_assembly::Symbol=:auto,
     coupled_bem_image_fusion::Bool=true,
     coupled_bem_max_registers::Int=0,
+    exterior=nothing,
+    condense_motion::Bool=false,
 ) where {T<:AbstractFloat}
     assembly_mode = resolve_coupled_bem_assembly(coupled_bem_assembly, bem_backend, validation_diagnostics)
     (coupled_bem_max_registers == 0 || 32 <= coupled_bem_max_registers <= 255) ||
@@ -2273,6 +2282,11 @@ function build_coupled_system(
     )
     transducer_condensation && !(bem_backend == :rocm && static_condensation) &&
         error("Hybrid transducer condensation requires ROCm static condensation.")
+    reduced = exterior !== nothing
+    reduced && !(bem_backend == :cuda && static_condensation && assembly_mode == :combined &&
+        !retain_interface_radiation && !validation_diagnostics && cache !== nothing) &&
+        error("Exterior condensation requires cached combined CUDA static condensation without replay.")
+    condense_motion && !reduced && error("Moving surface reduction requires exterior condensation.")
     fem_stage_started = time_ns()
     resolved_transducer_operators = isnothing(transducer_operators) ?
                                     assemble_transducer_operators(
@@ -2287,7 +2301,7 @@ function build_coupled_system(
     end
     retained_fem_vertices = sort(unique(vcat(
         interface_map.fem_vertex_indices,
-        transducer_condensation ? Int[] : transducer_fem_vertices,
+        (transducer_condensation || condense_motion) ? Int[] : transducer_fem_vertices,
     )))
     prepared = isnothing(cache) ? prepare_coupled_cache(
         fem_mesh,
@@ -2315,26 +2329,37 @@ function build_coupled_system(
         error("Coupled cache retained FEM vertices do not match the current moving surfaces.")
     omega = T(2pi) * frequency_hz
     wavenumber = omega / sound_speed
-    fem_system = assemble_fem_dynamic_stiffness(
-        prepared.stiffness,
-        prepared.mass,
-        wavenumber;
-        bulk_loss_mass=prepared.bulk_loss_mass,
-    )
-    fem_system = add_thermoviscous_terms(
-        fem_system, prepared.thermoviscous_operator, frequency_hz, sound_speed, density)
-    wall_admittances = Complex{T}[
-        miki_rigid_backed_surface_admittance(
-            frequency_hz,
-            sound_speed,
-            density,
-            operator.thickness_m,
-            operator.flow_resistivity_pa_s_per_m2,
-        )
-        for operator in prepared.wall_impedance_operators
+    layout = get(prepared, :screening_layout, nothing)
+    mechanical_impedance = Complex{T}[
+        BeatEngineCoupled.mechanical_impedance(transducer, omega, density, sound_speed)
+        for transducer in transducers
     ]
-    for (operator, admittance) in zip(prepared.wall_impedance_operators, wall_admittances)
-        fem_system -= neumann_scale(density, omega) * admittance .* operator.matrix
+    if layout === nothing
+        fem_system = assemble_fem_dynamic_stiffness(
+            prepared.stiffness,
+            prepared.mass,
+            wavenumber;
+            bulk_loss_mass=prepared.bulk_loss_mass,
+        )
+        fem_system = add_thermoviscous_terms(
+            fem_system, prepared.thermoviscous_operator, frequency_hz, sound_speed, density)
+        wall_admittances = Complex{T}[
+            miki_rigid_backed_surface_admittance(
+                frequency_hz,
+                sound_speed,
+                density,
+                operator.thickness_m,
+                operator.flow_resistivity_pa_s_per_m2,
+            )
+            for operator in prepared.wall_impedance_operators
+        ]
+        for (operator, admittance) in zip(prepared.wall_impedance_operators, wall_admittances)
+            fem_system -= neumann_scale(density, omega) * admittance .* operator.matrix
+        end
+    else
+        wall_admittances = Complex{T}[]
+        fem_system = update_screening_matrix!(layout, wavenumber, neumann_scale(density, omega),
+            mechanical_impedance)
     end
     interface_operators = prepared.interface_operators
     transducer_count = length(transducers)
@@ -2362,7 +2387,17 @@ function build_coupled_system(
     fuse_images = assembly_mode == :combined && coupled_bem_image_fusion &&
         length(BeatEngineCore.symmetry_image_transforms(prepared.symmetry_mode)) > 1
     image_max_registers = fuse_images ? coupled_bem_max_registers : 0
-    operators = assembly_mode == :combined ? BeatEngineCore.assemble_coupled_burton_miller_cuda(
+    if reduced
+        (prescribed_bem_count == 0 && iszero(bem_motion_flux) &&
+            iszero(resolved_transducer_operators.bem_force)) ||
+            error("Exterior condensation does not support exterior sources.")
+    end
+    exterior_key = reduced ? (exterior.key, frequency_hz, sound_speed, density, propagation_sign(),
+        quadrature_order, singular_order, prepared.symmetry_mode, fuse_images, image_max_registers,
+        T, BeatEngineCore.cuda_module().device()) : nothing
+    response = reduced ? _lookup_exterior!(exterior.cache, exterior_key) : nothing
+    hit = response !== nothing
+    operators = hit ? nothing : assembly_mode == :combined ? BeatEngineCore.assemble_coupled_burton_miller_cuda(
         bem_mesh, prepared, wavenumber; fused=fuse_images, max_registers=image_max_registers,
     ) : assemble_regular_galerkin_operators(
         bem_mesh,
@@ -2393,7 +2428,10 @@ function build_coupled_system(
     bem_matrix_started = time_ns()
     linear_backend = bem_backend in (:cuda, :rocm) && !validation_diagnostics ?
                      bem_backend : :cpu
-    bem_blocks = if assembly_mode == :combined
+    bem_blocks = if hit
+        (bem_lhs=nothing, bem_rhs_operator=nothing, bem_interface_block=nothing,
+         bem_motion_block=nothing, bem_prescribed_rhs=nothing)
+    elseif assembly_mode == :combined
         BeatEngineCore.build_cuda_combined_bem_blocks(operators, prepared.device_bem_flux_sparse,
             bem_motion_flux, bem_prescribed_neumann)
     elseif bem_backend in (:cuda, :rocm)
@@ -2462,6 +2500,17 @@ function build_coupled_system(
                                bem_rhs_operator * bem_prescribed_neumann,
         )
     end
+    if reduced && !hit
+        cuda = BeatEngineCore.cuda_module()
+        try
+            response = _store_exterior!(exterior.cache, exterior_key,
+                bem_blocks.bem_lhs, bem_blocks.bem_interface_block)
+        finally
+            cuda.unsafe_free!(bem_blocks.bem_lhs)
+            isnothing(response) && cuda.unsafe_free!(bem_blocks.bem_interface_block)
+            isnothing(bem_blocks.bem_motion_block) || cuda.unsafe_free!(bem_blocks.bem_motion_block)
+        end
+    end
     bem_lhs = bem_blocks.bem_lhs
     bem_rhs_operator = bem_blocks.bem_rhs_operator
     bem_prescribed_rhs = isnothing(bem_blocks.bem_prescribed_rhs) ?
@@ -2474,14 +2523,23 @@ function build_coupled_system(
     bem_matrix_s = (time_ns() - bem_matrix_started) / 1.0e9
 
     condensation_started = time_ns()
+    schur_vertices = retained_fem_vertices
+    if condense_motion
+        n = length(fem_mesh.vertices)
+        if layout === nothing
+            fem_system = _augment_cuda_motion(fem_system, resolved_transducer_operators,
+                normal_derivative_scale, mechanical_impedance)
+        end
+        schur_vertices = vcat(retained_fem_vertices, (n+1):(n+transducer_count))
+    end
     condensation = if !static_condensation
         nothing
     elseif bem_backend == :cuda
         _build_cuda_fem_condensation(
             fem_system,
             interface_operators,
-            retained_fem_vertices;
-            analysis_cache=prepared.cuda_fem_analysis,
+            schur_vertices;
+            analysis_cache=prepared.cuda_fem_analysis, layout,
         )
     else
         _build_rocm_hybrid_fem_condensation(
@@ -2496,9 +2554,9 @@ function build_coupled_system(
 
     block_assembly_started = time_ns()
     fem_count = length(fem_mesh.vertices)
-    bem_count = length(bem_mesh.vertices)
+    bem_count = reduced ? 0 : length(bem_mesh.vertices)
     interface_count = length(interface_map.fem_vertex_indices)
-    retained_fem_count = length(retained_fem_vertices)
+    retained_fem_count = length(schur_vertices)
     formulation = static_condensation ? :fem_interface_condensed : :monolithic
     fem_range = 1:fem_count
     gamma_range = static_condensation ? (1:retained_fem_count) : nothing
@@ -2524,12 +2582,14 @@ function build_coupled_system(
         (acoustic_system_count + 2 * transducer_count)
     )
     system_count = acoustic_system_count + 2 * transducer_count
+    if condense_motion
+        # The last Schur rows are the mechanical equations, already assembled.
+        mechanical_range = (length(retained_fem_vertices)+1):retained_fem_count
+        electrical_range = (acoustic_system_count+1):(acoustic_system_count+transducer_count)
+        system_count = acoustic_system_count + transducer_count
+    end
     coupled_fem_range = static_condensation ? gamma_range : fem_range
     coupled_fem_vertices = static_condensation ? retained_fem_vertices : collect(fem_range)
-    mechanical_impedance = Complex{T}[
-        BeatEngineCoupled.mechanical_impedance(transducer, omega, density, sound_speed)
-        for transducer in transducers
-    ]
     electrical_impedance = Complex{T}[
         BeatEngineCoupled.electrical_impedance(transducer, omega)
         for transducer in transducers
@@ -2604,16 +2664,33 @@ function build_coupled_system(
                     row_offset=first(flux_range) - 1,
                 )
             end
-            view(d_coupled, bem_range, bem_range) .= bem_lhs
-            view(d_coupled, bem_range, flux_range) .= bem_blocks.bem_interface_block
-            scatter_sparse!(
-                d_coupled,
-                prepared.device_sparse_blocks.bem_trace;
-                row_offset=first(flux_range) - 1,
-                column_offset=first(bem_range) - 1,
-                alpha=-one(Complex{T}),
-            )
-            if transducer_count > 0
+            if reduced
+                # T_F p_F - T_B H q = 0. The trace rows select BEM nodes.
+                trace_nodes = device_array(Int32.(interface_map.fem_to_bem_vertex_indices))
+                try
+                    view(d_coupled, flux_range, flux_range) .= -view(response, trace_nodes, :)
+                finally
+                    accelerator.unsafe_free!(trace_nodes)
+                end
+            else
+                view(d_coupled, bem_range, bem_range) .= bem_lhs
+                view(d_coupled, bem_range, flux_range) .= bem_blocks.bem_interface_block
+                scatter_sparse!(
+                    d_coupled,
+                    prepared.device_sparse_blocks.bem_trace;
+                    row_offset=first(flux_range) - 1,
+                    column_offset=first(bem_range) - 1,
+                    alpha=-one(Complex{T}),
+                )
+            end
+            if condense_motion
+                d_electrical = device_array(Matrix(Diagonal(electrical_impedance)))
+                d_force_factor = device_array(Matrix(Diagonal(Complex{T}.(force_factor))))
+                append!(transducer_allocations, (d_electrical, d_force_factor))
+                view(d_coupled, mechanical_range, electrical_range) .= -d_force_factor
+                view(d_coupled, electrical_range, mechanical_range) .= d_force_factor
+                view(d_coupled, electrical_range, electrical_range) .= d_electrical
+            elseif transducer_count > 0
                 fem_motion = transducer_condensation ? condensation.motion_gamma :
                              Matrix(resolved_transducer_operators.fem_surface[coupled_fem_vertices, :])
                 fem_force = transducer_condensation ? condensation.force_gamma :
@@ -2648,9 +2725,9 @@ function build_coupled_system(
                     ),
                 )
                 view(d_coupled, coupled_fem_range, mechanical_range) .= d_fem_motion
-                view(d_coupled, bem_range, mechanical_range) .= bem_blocks.bem_motion_block
+                reduced || (view(d_coupled, bem_range, mechanical_range) .= bem_blocks.bem_motion_block)
                 view(d_coupled, mechanical_range, coupled_fem_range) .= d_fem_force
-                view(d_coupled, mechanical_range, bem_range) .= d_bem_force
+                reduced || (view(d_coupled, mechanical_range, bem_range) .= d_bem_force)
                 view(d_coupled, mechanical_range, mechanical_range) .= d_mechanical
                 view(d_coupled, mechanical_range, electrical_range) .= -d_force_factor
                 view(d_coupled, electrical_range, mechanical_range) .= d_force_factor
@@ -2658,10 +2735,12 @@ function build_coupled_system(
             end
             accelerator.synchronize()
         finally
-            accelerator.unsafe_free!(bem_lhs)
-            accelerator.unsafe_free!(bem_blocks.bem_interface_block)
-            isnothing(bem_blocks.bem_motion_block) ||
-                accelerator.unsafe_free!(bem_blocks.bem_motion_block)
+            if !reduced
+                accelerator.unsafe_free!(bem_lhs)
+                accelerator.unsafe_free!(bem_blocks.bem_interface_block)
+                isnothing(bem_blocks.bem_motion_block) ||
+                    accelerator.unsafe_free!(bem_blocks.bem_motion_block)
+            end
             isnothing(bem_blocks.bem_prescribed_rhs) ||
                 accelerator.unsafe_free!(bem_blocks.bem_prescribed_rhs)
             for allocation in transducer_allocations
@@ -2776,7 +2855,10 @@ function build_coupled_system(
         owns_cache=isnothing(cache),
         validation_diagnostics=validation_diagnostics,
         scalar_type=T,
-        full_system_order=fem_count + bem_count + interface_count + 2 * transducer_count,
+        exterior_response=response,
+        exterior_hit=hit,
+        condensed_motion=condense_motion,
+        full_system_order=fem_count + length(bem_mesh.vertices) + interface_count + 2 * transducer_count,
         solved_system_order=system_count,
         timings=(
             fem_system_s=fem_system_s,
@@ -2999,7 +3081,7 @@ function _solve_rocm_hybrid_condensed_excitations(
     ]
 end
 
-function solve_coupled_excitations(system, excitations)
+function solve_coupled_excitations(system, excitations; reconstruct_interior=true)
     T = system.scalar_type
     requested = collect(excitations)
     isempty(requested) && error("At least one coupled excitation is required.")
@@ -3088,6 +3170,9 @@ function solve_coupled_excitations(system, excitations)
         cuda = BeatEngineCore.cuda_module()
         cudss = _cudss_module()
         condensation = system.condensation
+        if system.condensed_motion
+            fem_rhs = vcat(fem_rhs, zeros(Complex{T}, length(system.transducers), excitation_count))
+        end
         permuted_rhs = fem_rhs[condensation.permutation, :]
         d_fem_rhs = cuda.CuArray(permuted_rhs)
         d_forward = similar(d_fem_rhs)
@@ -3119,19 +3204,40 @@ function solve_coupled_excitations(system, excitations)
             end
             d_solution = system.factorization \ d_rhs
             view(d_forward, schur_rows, :) .= view(d_solution, system.gamma_range, :)
-            cudss.cudss(
-                "solve_bwd_schur",
-                condensation.solver,
-                d_fem_rhs,
-                d_forward;
-                asynchronous=false,
-            )
-            view(d_fem_rhs, schur_rows, :) .= view(d_solution, system.gamma_range, :)
-            cuda.synchronize()
-            permuted_pressure = Complex{T}.(Array(d_fem_rhs))
-            fem_pressure = similar(permuted_pressure)
-            fem_pressure[condensation.permutation, :] = permuted_pressure
-            bem_pressure = Complex{T}.(Array(view(d_solution, system.bem_range, :)))
+            if system.exterior_response === nothing || reconstruct_interior
+                cudss.cudss(
+                    "solve_bwd_schur",
+                    condensation.solver,
+                    d_fem_rhs,
+                    d_forward;
+                    asynchronous=false,
+                )
+                view(d_fem_rhs, schur_rows, :) .= view(d_solution, system.gamma_range, :)
+                cuda.synchronize()
+                permuted_pressure = Complex{T}.(Array(d_fem_rhs))
+                fem_pressure = similar(permuted_pressure)
+                fem_pressure[condensation.permutation, :] = permuted_pressure
+                if system.condensed_motion
+                    fem_pressure = fem_pressure[system.fem_range, :]
+                end
+            else
+                # Only exterior pressure and interface diagnostics are requested.
+                # The FEM trace is entirely retained. Never expose a partial
+                # interior as a reconstructed pressure field to general callers.
+                fem_pressure = zeros(Complex{T}, length(system.fem_mesh.vertices), excitation_count)
+                retained = system.retained_fem_vertices
+                fem_pressure[retained, :] = Array(view(d_solution, 1:length(retained), :))
+            end
+            if system.exterior_response === nothing
+                bem_pressure = Complex{T}.(Array(view(d_solution, system.bem_range, :)))
+            else
+                trace = system.exterior_response * view(d_solution, system.flux_range, :)
+                try
+                    bem_pressure = Array(trace)
+                finally
+                    cuda.unsafe_free!(trace)
+                end
+            end
             interface_flux = Complex{T}.(Array(view(d_solution, system.flux_range, :)))
             diaphragm_velocity = Complex{T}.(
                 Array(view(d_solution, system.mechanical_range, :)),

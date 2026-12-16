@@ -2742,10 +2742,10 @@ function solve_interior_request(request, system, bounded_regions; event_mode=fal
     return (cancelled=false, solved_count=solved_count)
 end
 
-function solve_request(request; event_mode=false)
+function solve_request(request; event_mode=false, exterior_cache=nothing)
     convention = get(get(request, "solver_options", Dict()), "phasor_convention", NEGATIVE_TIME_PHASOR)
     return with_phasor_convention(convention) do
-        solve_request_impl(request; event_mode=event_mode)
+        solve_request_impl(request; event_mode, exterior_cache)
     end
 end
 
@@ -2772,7 +2772,7 @@ function _condensed_split_timings(system, solutions)
     return timings
 end
 
-function solve_request_impl(request; event_mode=false)
+function solve_request_impl(request; event_mode=false, exterior_cache=nothing)
     validate_system_request(request)
     BeatEngineContract.BeatEngineProvenance.engine_identity()
     BeatEngineContract.BeatEngineProvenance.runtime_identity()
@@ -2791,6 +2791,10 @@ function solve_request_impl(request; event_mode=false)
 
     bounded_regions = [region for region in regions if String(region["kind"]) == "bounded_air"]
     unbounded_regions = [region for region in regions if String(region["kind"]) == "unbounded_air"]
+    if get(get(request, "solver_options", Dict()), "cuda_screening", "off") != "off"
+        !isempty(bounded_regions) && !isempty(unbounded_regions) ||
+            error("CUDA screening requires a coupled request.")
+    end
     if !isempty(bounded_regions) && isempty(unbounded_regions)
         for component in components
             String(component["kind"]) == "ideal_velocity_source" || continue
@@ -2880,69 +2884,87 @@ function solve_request_impl(request; event_mode=false)
     field_batch = exterior_field_output_batch(outputs, field_points_by_output, bem_backend)
     metal_field_batch = exterior_metal_field_output_batch(outputs, field_points_by_output, bem_backend)
     mesh_setup_started = time_ns()
-    fem_domains = aggregate_fem_domains(
-        meshes,
-        bounded_regions,
-        boundaries,
-        FloatType;
-        moving_boundary_ids=Set(String(id) for component in components for id in component["boundary_ids"]),
-    )
-    fem_mesh = fem_domains.mesh
-    bem_domain = aggregate_bem_region(meshes, unbounded_region, boundaries, FloatType)
-    bem_mesh = bem_domain.mesh
-    symmetry_tolerance = max(
-        symmetry_plane_tolerance(fem_mesh.vertices),
-        symmetry_plane_tolerance(bem_mesh.vertices),
-    )
-    fem_mesh = VolumeMesh(
-        snap_symmetry_plane_vertices(
-            fem_mesh.vertices,
+    screening = get(solver_options, "cuda_screening", "off") != "off"
+    candidate_key = nothing
+    previous = nothing
+    if screening && exterior_cache !== nothing
+        # Only an immediately adjacent continuation of the same immutable
+        # candidate can borrow its prepared meshes and cuDSS symbolic analysis.
+        candidate_key = (request=filter(p -> !(first(p) in ("frequencies_hz", "cancel_path")), Dict(request)),
+                         meshes=RUN_MESH_PROVENANCE[], device=BeatEngineCore.cuda_module().device())
+        previous = exterior_cache.candidate
+        if previous !== nothing && !isequal(previous.key, candidate_key)
+            BeatEngineCoupled.clear_candidate!(exterior_cache)
+            previous = nothing
+        end
+    end
+    if previous === nothing
+        fem_domains = aggregate_fem_domains(
+            meshes,
+            bounded_regions,
+            boundaries,
+            FloatType;
+            moving_boundary_ids=Set(String(id) for component in components for id in component["boundary_ids"]),
+        )
+        fem_mesh = fem_domains.mesh
+        bem_domain = aggregate_bem_region(meshes, unbounded_region, boundaries, FloatType)
+        bem_mesh = bem_domain.mesh
+        symmetry_tolerance = max(
+            symmetry_plane_tolerance(fem_mesh.vertices),
+            symmetry_plane_tolerance(bem_mesh.vertices),
+        )
+        fem_mesh = VolumeMesh(
+            snap_symmetry_plane_vertices(
+                fem_mesh.vertices,
+                symmetry_mode;
+                tolerance=symmetry_tolerance,
+            ),
+            fem_mesh.tetrahedra,
+            fem_mesh.tetra_physical_tags,
+            fem_mesh.boundary_faces,
+            fem_mesh.boundary_physical_tags,
+            fem_mesh.physical_names,
+            fem_mesh.quadratic_tetrahedra,
+            fem_mesh.quadratic_boundary_faces,
+        )
+        bem_mesh = snap_symmetry_planes(
+            bem_mesh,
             symmetry_mode;
             tolerance=symmetry_tolerance,
-        ),
-        fem_mesh.tetrahedra,
-        fem_mesh.tetra_physical_tags,
-        fem_mesh.boundary_faces,
-        fem_mesh.boundary_physical_tags,
-        fem_mesh.physical_names,
-        fem_mesh.quadratic_tetrahedra,
-        fem_mesh.quadratic_boundary_faces,
-    )
-    bem_mesh = snap_symmetry_planes(
-        bem_mesh,
-        symmetry_mode;
-        tolerance=symmetry_tolerance,
-    )
-    validate_volume_symmetry_fundamental_domain!(
-        fem_mesh,
-        symmetry_mode;
-        tolerance=symmetry_tolerance,
-    )
-    validate_symmetry_fundamental_domain!(
-        bem_mesh,
-        symmetry_mode;
-        tolerance=symmetry_tolerance,
-    )
-    validate_compiled_ground_volume!(
-        fem_mesh,
-        symmetry_mode;
-        tolerance=symmetry_tolerance,
-    )
-    validate_compiled_ground_domain!(
-        bem_mesh,
-        symmetry_mode;
-        min_clearance_m=Float64(get(solver_options, "ground_plane_min_clearance_m", 0.0)),
-        tolerance=symmetry_tolerance,
-    )
-    combined_interfaces = combined_interface_map_from_wire(
-        interfaces,
-        fem_domains,
-        boundaries,
-        bem_domain,
-    )
-    interface_averages = interface_average_weights(
-        fem_mesh, combined_interfaces.maps, combined_interfaces.ranges, FloatType,
-    )
+        )
+        validate_volume_symmetry_fundamental_domain!(
+            fem_mesh,
+            symmetry_mode;
+            tolerance=symmetry_tolerance,
+        )
+        validate_symmetry_fundamental_domain!(
+            bem_mesh,
+            symmetry_mode;
+            tolerance=symmetry_tolerance,
+        )
+        validate_compiled_ground_volume!(
+            fem_mesh,
+            symmetry_mode;
+            tolerance=symmetry_tolerance,
+        )
+        validate_compiled_ground_domain!(
+            bem_mesh,
+            symmetry_mode;
+            min_clearance_m=Float64(get(solver_options, "ground_plane_min_clearance_m", 0.0)),
+            tolerance=symmetry_tolerance,
+        )
+        combined_interfaces = combined_interface_map_from_wire(
+            interfaces,
+            fem_domains,
+            boundaries,
+            bem_domain,
+        )
+        interface_averages = interface_average_weights(
+            fem_mesh, combined_interfaces.maps, combined_interfaces.ranges, FloatType,
+        )
+    else
+        (; fem_domains, fem_mesh, bem_domain, bem_mesh, combined_interfaces, interface_averages) = previous
+    end
     interface_map = combined_interfaces.map
     mesh_setup_s = (time_ns() - mesh_setup_started) / 1.0e9
     sound_speed = FloatType(reference_sound_speed)
@@ -3117,12 +3139,26 @@ function solve_request_impl(request; event_mode=false)
     rocm_transducer_condensation = !rom_requested &&
         isnothing(get(solver_options, "speaker_rom_rank_experiment", nothing)) &&
         BeatEngineCoupled._rocm_transducer_condensation_enabled(bem_backend, static_condensation, transducers)
+    reduction = get(solver_options, "cuda_screening", "off")
+    reduction in ("off", "exterior", "motion", "sparse") || error("Unknown CUDA screening mode")
+    if reduction != "off"
+        (exterior_cache !== nothing && bem_backend == :cuda && static_condensation &&
+         !validation_diagnostics && cache_frequency_invariant && effective_bem_assembly == :combined &&
+         !isempty(interface_map.fem_vertex_indices) && prescribed_bem_count == 0 &&
+         !isempty(outputs) && all(o -> o["quantity"] == "exterior_pressure", outputs) &&
+         !haskey(solver_options, "speaker_rom_rank_experiment") &&
+         !haskey(solver_options, "continuous_speaker_rom") &&
+         all(t -> isempty(t.bem_boundary_tags), transducers)) ||
+            error("CUDA screening requires cached combined coupled CUDA, internal drives and exterior pressure only.")
+    end
+    condense_motion = reduction in ("motion", "sparse") && !isempty(transducers)
+    reduction == "sparse" && !condense_motion && error("Sparse screening requires an internal transducer.")
     transducer_fem_vertices = isempty(transducers) ?
                               Int[] :
                               unique(findnz(transducer_operators.fem_surface)[1])
     retained_fem_vertices = sort(unique(vcat(
         interface_map.fem_vertex_indices,
-        rocm_transducer_condensation ? Int[] : transducer_fem_vertices,
+        (rocm_transducer_condensation || condense_motion) ? Int[] : transducer_fem_vertices,
     )))
     # CPU condensation is deliberately isolated from the accelerator implementations. CUDA
     # continues to use cuDSS and ROCm continues to use the hybrid CPU-Schur/ROCm-dense path in
@@ -3166,7 +3202,10 @@ function solve_request_impl(request; event_mode=false)
     cancelled && return (cancelled=true, solved_count=solved_count)
     if cache_frequency_invariant
         cache_setup_started = time_ns()
-        coupled_cache = if use_condensed_solver
+        coupled_cache = if previous !== nothing
+            exterior_cache.candidate = nothing
+            previous.coupled_cache
+        elseif use_condensed_solver
             prepare_condensed_coupled_cache(
                 fem_mesh,
                 bem_mesh,
@@ -3199,8 +3238,19 @@ function solve_request_impl(request; event_mode=false)
                 thermoviscous_walls=fem_domains.thermoviscous_walls,
             )
         end
+        if reduction == "sparse" && previous === nothing
+            try
+                layout = BeatEngineCoupled.screening_layout(coupled_cache, transducer_operators)
+                coupled_cache = merge(coupled_cache, (screening_layout=layout,))
+            catch
+                release_coupled_cache!(coupled_cache)
+                rethrow()
+            end
+        end
         cache_setup_s = (time_ns() - cache_setup_started) / 1.0e9
     end
+    exterior = reduction == "off" ? nothing : (cache=exterior_cache,
+        key=BeatEngineCoupled.exterior_digest(bem_mesh, coupled_cache.interface_operators))
     radiation_requested = any(String(output["quantity"]) == "interface_radiated_pressure" for output in outputs)
     # Keep source IDs stable when an excitation subset leaves an exterior source
     # silent, or its motion projection happens to be zero.
@@ -3317,6 +3367,7 @@ function solve_request_impl(request; event_mode=false)
                     symmetry_mode=symmetry_mode,
                     static_condensation=static_condensation,
                     transducer_condensation=rocm_transducer_condensation,
+                    exterior, condense_motion,
                     coupled_bem_assembly=coupled_bem_assembly,
                     coupled_bem_image_fusion=coupled_bem_image_fusion,
                     coupled_bem_max_registers=coupled_bem_max_registers,
@@ -3379,7 +3430,8 @@ function solve_request_impl(request; event_mode=false)
                             excitations;
                             reconstruct_interior=reconstruct_interior,
                         ) :
-                        solve_coupled_excitations(coupled_system, excitations)
+                        solve_coupled_excitations(coupled_system, excitations;
+                            reconstruct_interior=exterior === nothing)
             solve_s = (time_ns() - solve_started) / 1.0e9
             interface_error_sets = [
                 per_interface_errors(
@@ -3837,27 +3889,27 @@ function solve_request_impl(request; event_mode=false)
                     "field_s" => field_s,
                     "mesh_setup_s" => frequency_index == 1 ? mesh_setup_s : 0.0,
                     "cache_setup_s" => frequency_index == 1 ? cache_setup_s : 0.0,
-                    "fem_matrix_cache_s" => frequency_index == 1 ?
+                    "fem_matrix_cache_s" => frequency_index == 1 && previous === nothing ?
                                             coupled_system.cache.timings.fem_matrix_cache_s : 0.0,
-                    "interface_operator_cache_s" => frequency_index == 1 ?
+                    "interface_operator_cache_s" => frequency_index == 1 && previous === nothing ?
                                                     coupled_system.cache.timings.interface_operator_cache_s : 0.0,
-                    "bem_space_cache_s" => frequency_index == 1 ?
+                    "bem_space_cache_s" => frequency_index == 1 && previous === nothing ?
                                            coupled_system.cache.timings.bem_space_cache_s : 0.0,
-                    "bem_singular_cache_s" => frequency_index == 1 ?
+                    "bem_singular_cache_s" => frequency_index == 1 && previous === nothing ?
                                               coupled_system.cache.timings.bem_singular_cache_s : 0.0,
-                    "bem_cpu_assembly_cache_s" => frequency_index == 1 ?
+                    "bem_cpu_assembly_cache_s" => frequency_index == 1 && previous === nothing ?
                                                   coupled_system.cache.timings.bem_cpu_assembly_cache_s : 0.0,
-                    "bem_device_regular_cache_s" => frequency_index == 1 ?
+                    "bem_device_regular_cache_s" => frequency_index == 1 && previous === nothing ?
                                                     coupled_system.cache.timings.bem_device_regular_cache_s : 0.0,
-                    "bem_device_singular_cache_s" => frequency_index == 1 ?
+                    "bem_device_singular_cache_s" => frequency_index == 1 && previous === nothing ?
                                                      coupled_system.cache.timings.bem_device_singular_cache_s : 0.0,
-                    "bem_device_image_cache_s" => frequency_index == 1 ?
+                    "bem_device_image_cache_s" => frequency_index == 1 && previous === nothing ?
                                                   coupled_system.cache.timings.bem_device_image_cache_s : 0.0,
-                    "bem_identity_cache_s" => frequency_index == 1 ?
+                    "bem_identity_cache_s" => frequency_index == 1 && previous === nothing ?
                                               coupled_system.cache.timings.bem_identity_cache_s : 0.0,
-                    "device_block_cache_s" => frequency_index == 1 ?
+                    "device_block_cache_s" => frequency_index == 1 && previous === nothing ?
                                               coupled_system.cache.timings.device_block_cache_s : 0.0,
-                    "field_cache_s" => frequency_index == 1 ?
+                    "field_cache_s" => frequency_index == 1 && previous === nothing ?
                                        coupled_system.cache.timings.field_cache_s : 0.0,
                     "fem_system_s" => coupled_system.timings.fem_system_s,
                     "bem_operator_s" => coupled_system.timings.bem_operator_s,
@@ -3916,7 +3968,14 @@ function solve_request_impl(request; event_mode=false)
             end
             diagnostics["fem_interior_residual"] = use_condensed_solver && reconstruct_interior ?
                 maximum(solution.fem_interior_residual for solution in solutions) : nothing
-            diagnostics["fem_interior_reconstruction"] = !use_condensed_solver ? "monolithic" :
+            if exterior !== nothing
+                diagnostics["cuda_screening"] = reduction
+                diagnostics["cuda_continuation"] = previous !== nothing
+                diagnostics["exterior_cache_hit"] = coupled_system.exterior_hit
+                diagnostics["exterior_cache_bytes"] = exterior_cache.bytes
+            end
+            diagnostics["fem_interior_reconstruction"] = exterior !== nothing ? "skipped" :
+                                                         !use_condensed_solver ? "monolithic" :
                                                          reconstruct_interior ? "evaluated" : "skipped"
             if use_condensed_solver
                 diagnostics["coupled_sweep_pipeline"] = sweep_pipeline !== nothing &&
@@ -3950,6 +4009,12 @@ function solve_request_impl(request; event_mode=false)
             release_coupled_system!(coupled_system)
             coupled_system = nothing
             solved_count = frequency_index
+        end
+        if exterior !== nothing && !cancelled && previous === nothing &&
+                get(solver_options, "cuda_continue", false) === true
+            exterior_cache.candidate = (; key=candidate_key, coupled_cache,
+                fem_domains, fem_mesh, bem_domain, bem_mesh, combined_interfaces, interface_averages)
+            coupled_cache = nothing
         end
     finally
         # Before the cache: the producer assembles from the cache's device buffers.
@@ -4291,6 +4356,7 @@ function worker_ready_announcement()
     ready["field_quantities"] = Dict(backend => ["pressure", "pressure_gradient_v1"] for backend in ("cpu", "cuda", "rocm", "metal"))
     ready["compiled_worker"] = COMPILED_WORKER_LOAD[]
     ready["worker_cleanup_policies"] = ["aggressive", "cuda_reuse"]
+    ready["cuda_screening_modes"] = ["exterior", "motion", "sparse"]
     push!(ready["operations"], "reclaim")
     return ready
 end
@@ -4299,6 +4365,9 @@ function run_worker()
     println(JSON.json(worker_ready_announcement()))
     flush(stdout)
     requests_since_cleanup = 0
+    # A bound, not a reservation. Fits the distinct ordered meshes and
+    # frequencies in a long XY screen without canonicalizing triangles.
+    exterior_cache = BeatEngineCoupled.CudaExteriorCache(1536 * 1024^2)
     for line in eachline(stdin)
         isempty(strip(line)) && continue
         try
@@ -4306,6 +4375,7 @@ function run_worker()
             validate_worker_submission(submission)
             if get(submission, "operation", "solve") == "reclaim"
                 cleanup_started = time_ns()
+                BeatEngineCoupled.clear_exterior!(exterior_cache)
                 reclaim_accelerator_memory!()
                 requests_since_cleanup = 0
                 println(JSON.json(Dict("type" => "completed", "worker_cleanup" => Dict(
@@ -4341,7 +4411,10 @@ function run_worker()
             elseif operation == "solve"
                 cleanup = cleanup_options(options)
                 release_all_bem_field_evaluation_caches!()
-                outcome = solve_request(request; event_mode=true)
+                if get(options, "cuda_screening", "off") == "off"
+                    BeatEngineCoupled.clear_candidate!(exterior_cache)
+                end
+                outcome = solve_request(request; event_mode=true, exterior_cache)
                 # Preserve historical driver reclamation by default. Campaign
                 # clients may opt into bounded reuse; cancellation, pressure,
                 # periodic cleanup and failures still take the full path.
@@ -4358,6 +4431,12 @@ function run_worker()
                 requests_since_cleanup += 1
                 reason = cleanup_reason(cleanup, requests_since_cleanup;
                     cancelled=outcome.cancelled, free_fraction=free_fraction)
+                # A periodic cleanup can coincide with device pressure.
+                if reason in ("cancelled", "memory_unknown", "memory_pressure", "aggressive") ||
+                        isnothing(free_fraction) || !isfinite(free_fraction) ||
+                        free_fraction <= cleanup.min_free_fraction
+                    BeatEngineCoupled.clear_exterior!(exterior_cache)
+                end
                 if reason == "aggressive"
                     finish_aggressive_solve!(outcome.solved_count,
                         event -> println(JSON.json(event)), reclaim_accelerator_memory!)
@@ -4385,6 +4464,7 @@ function run_worker()
                 error("Unsupported coupled worker operation: $operation")
             end
         catch exception
+            BeatEngineCoupled.clear_exterior!(exterior_cache)
             reclaim_accelerator_memory!()
             requests_since_cleanup = 0
             error_text = sprint(showerror, exception, catch_backtrace())
@@ -4392,5 +4472,6 @@ function run_worker()
         end
         flush(stdout)
     end
+    BeatEngineCoupled.clear_exterior!(exterior_cache)
 end
 
