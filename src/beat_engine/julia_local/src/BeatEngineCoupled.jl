@@ -3224,7 +3224,8 @@ function solve_coupled_excitations(system, excitations; reconstruct_interior=tru
                 # Only exterior pressure and interface diagnostics are requested.
                 # The FEM trace is entirely retained. Never expose a partial
                 # interior as a reconstructed pressure field to general callers.
-                fem_pressure = zeros(Complex{T}, length(system.fem_mesh.vertices), excitation_count)
+                fem_pressure = fill(Complex{T}(T(NaN), T(NaN)),
+                    length(system.fem_mesh.vertices), excitation_count)
                 retained = system.retained_fem_vertices
                 fem_pressure[retained, :] = Array(view(d_solution, 1:length(retained), :))
             end

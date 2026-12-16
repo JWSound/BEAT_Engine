@@ -31,14 +31,14 @@ using .BeatEngineCoupled
     transducer_ops = assemble_transducer_operators(fem, bem, [driver])
     layout = BeatEngineCoupled.screening_layout(reduced, transducer_ops)
     fast = merge(reduced, (screening_layout=layout,))
-    run(cache, reduction, hit) = begin
+    run(cache, reduction, hit; reconstruct_interior=true) = begin
         sys = build_coupled_system(fem, bem, mapping, 500.0, 343.0, 1.21;
             cache, bem_backend=:cuda, static_condensation=true, validation_diagnostics=false,
             quadrature_order=1, singular_order=1, transducers=[driver],
             exterior=reduction, condense_motion=cache !== regular)
         try
             @test sys.exterior_hit == hit
-            solve_coupled_excitations(sys, drives)
+            solve_coupled_excitations(sys, drives; reconstruct_interior)
         finally
             release_coupled_system!(sys)
         end
@@ -47,6 +47,7 @@ using .BeatEngineCoupled
         for sign in (POSITIVE_TIME_PHASOR, NEGATIVE_TIME_PHASOR)
             with_phasor_convention(sign) do
                 expected = run(regular, nothing, false)
+                interior = setdiff(eachindex(fem.vertices), mouth)
                 for results in (run(regular, exterior, false), run(reduced, exterior, true), run(fast, exterior, true))
                     @test length(store.entries) == 1
                     @test store.bytes == capacity
@@ -57,6 +58,13 @@ using .BeatEngineCoupled
                         end
                         @test candidate.pressure_continuity_error < 1e-9
                     end
+                end
+                skipped = run(fast, exterior, true; reconstruct_interior=false)
+                for (reference, candidate) in zip(expected, skipped)
+                    @test all(isnan, candidate.fem_pressure[interior])
+                    @test isapprox(candidate.fem_pressure[mouth], reference.fem_pressure[mouth]; rtol=1e-7)
+                    @test isapprox(candidate.bem_pressure, reference.bem_pressure; rtol=1e-7)
+                    @test candidate.pressure_continuity_error < 1e-9
                 end
             end
         end

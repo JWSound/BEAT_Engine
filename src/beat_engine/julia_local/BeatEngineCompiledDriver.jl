@@ -4010,7 +4010,7 @@ function solve_request_impl(request; event_mode=false, exterior_cache=nothing)
             coupled_system = nothing
             solved_count = frequency_index
         end
-        if exterior !== nothing && !cancelled && previous === nothing &&
+        if exterior !== nothing && !cancelled &&
                 get(solver_options, "cuda_continue", false) === true
             exterior_cache.candidate = (; key=candidate_key, coupled_cache,
                 fem_domains, fem_mesh, bem_domain, bem_mesh, combined_interfaces, interface_averages)
@@ -4431,10 +4431,7 @@ function run_worker()
                 requests_since_cleanup += 1
                 reason = cleanup_reason(cleanup, requests_since_cleanup;
                     cancelled=outcome.cancelled, free_fraction=free_fraction)
-                # A periodic cleanup can coincide with device pressure.
-                if reason in ("cancelled", "memory_unknown", "memory_pressure", "aggressive") ||
-                        isnothing(free_fraction) || !isfinite(free_fraction) ||
-                        free_fraction <= cleanup.min_free_fraction
+                if reason != "reuse"
                     BeatEngineCoupled.clear_exterior!(exterior_cache)
                 end
                 if reason == "aggressive"

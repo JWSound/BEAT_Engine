@@ -95,3 +95,46 @@ discards the process before allowing queued work to proceed. Termination cancels
 pending timers. `last_worker_cleanup` contains the latest cleanup diagnostic,
 including idle cleanup; the transport also logs it. Disabling the timer with
 `configure_idle_cleanup(None)` does not interrupt reclamation already in flight.
+
+## Coupled CUDA screening
+
+Check the worker's `cuda_screening_modes` before opting in. The default is
+`"off"`. For coupled requests with internal drives and only `exterior_pressure`
+outputs, the following solver options enable reuse across frequency batches.
+
+```json
+{
+  "solver_options": {
+    "bem_backend": "cuda",
+    "validation_diagnostics": false,
+    "static_condensation": true,
+    "cache_frequency_invariant": true,
+    "coupled_bem_assembly": "combined",
+    "cuda_screening": "exterior",
+    "cuda_continue": true,
+    "worker_cleanup": {"policy": "cuda_reuse", "max_requests": 8}
+  }
+}
+```
+
+- `exterior` caches the exterior pressure response to interface flux.
+- `motion` also retains mechanical velocity in the sparse FEM reduction for
+  internal transducers.
+- `sparse` additionally reuses the sparse matrix layout. It requires an internal
+  transducer, matching FEM coefficient patterns and no wall impedance or
+  thermoviscous operators.
+
+Screening skips interior reconstruction. In the Julia solver, only retained
+FEM vertices have computed pressures. Other entries are complex NaNs.
+
+Each worker holds up to 1.5 GiB of exterior responses, evicting the least
+recently used entries first. A single response larger than this limit fails
+the request. The limit excludes prepared meshes and cuDSS analysis, which
+`cuda_continue` retains for one candidate. Keep this flag set on successive
+batches. Only frequencies and the cancellation path may change for candidate
+reuse. A different candidate can still hit the exterior cache when its
+ordered exterior discretization, interface operators and solve settings match.
+
+Inspect `cuda_continuation`, `exterior_cache_hit` and `exterior_cache_bytes` in
+the per-frequency diagnostics. Every full cleanup, including the request
+interval and explicit idle reclamation, releases both caches.
