@@ -3251,8 +3251,12 @@ function solve_request_impl(request; event_mode=false)
     # lane starts provisionally after the first build and is re-planned after every frequency from
     # the measured sections. The speaker ROM and its rank experiment read the system later and
     # keep the sequential order.
-    lane_build = nothing
-    lane_next = nothing
+    # BLAB_COUPLED_FEM_LANE_DEPTH builds (default 2) run ahead, so a fast main loop does not wait for a
+    # FEM stage that could have started earlier. Only their FEM stages overlap: a build's dense part
+    # waits for the solve before it, so there are still at most two coupled systems.
+    lane_builds = Dict{Int,Task}()
+    lane_depth = parse(Int, get(ENV, "BLAB_COUPLED_FEM_LANE_DEPTH", "2"))
+    lane_depth in 1:4 || error("BLAB_COUPLED_FEM_LANE_DEPTH must be 1 through 4.")
     lane_plan = nothing
     lane_frequency_count = length(request["frequencies_hz"])
     # Written by the build that owns the index and read after it is joined, so no lock.
@@ -3403,6 +3407,13 @@ function solve_request_impl(request; event_mode=false)
         lane_fem_split_safe[previous] || wait(lane_solve_done[previous])
         lane_aborted[] ? nothing : build_frequency(next, true)
     end
+    queue_lane_builds = frequency_index -> begin
+        lane_plan !== nothing && lane_plan.enabled && !cancel_requested() || return nothing
+        for next in (frequency_index+1):min(frequency_index + lane_depth, lane_frequency_count)
+            haskey(lane_builds, next) || (lane_builds[next] = spawn_lane_build(next))
+        end
+        return nothing
+    end
     try
         # CPU exterior fields use BLAB_BEAT_CPU_FIELD_KERNEL (default simd), as exterior-only solves do.
         # Read inside the `try` so an invalid value takes the normal error and cleanup path.
@@ -3425,16 +3436,12 @@ function solve_request_impl(request; event_mode=false)
             assembly_started = time_ns()
             # Queued before this frequency's own build is collected, so it can start as soon as this
             # frequency's FEM stage is done.
-            if lane_plan !== nothing && lane_plan.enabled && frequency_index < lane_frequency_count &&
-               !cancel_requested()
-                lane_next = spawn_lane_build(frequency_index + 1)
-            end
-            built_ahead = lane_build !== nothing
+            queue_lane_builds(frequency_index)
+            built_ahead = haskey(lane_builds, frequency_index)
             coupled_system = if built_ahead
                 # Built beside the previous frequency's fields (BLAB_COUPLED_FEM_LANE).
-                built, lane_build = lane_build, nothing
                 try
-                    fetch(built)
+                    fetch(pop!(lane_builds, frequency_index))
                 catch exception
                     exception isa TaskFailedException || rethrow()
                     rethrow(exception.task.result)
@@ -3442,7 +3449,6 @@ function solve_request_impl(request; event_mode=false)
             else
                 build_frequency(frequency_index)
             end
-            lane_build, lane_next = lane_next, nothing
             assembly_s = (time_ns() - assembly_started) / 1.0e9
             use_condensed_solver && (dense_system_rows = size(coupled_system.factorization, 1))
             lane_dense_s = use_condensed_solver ?
@@ -3456,9 +3462,7 @@ function solve_request_impl(request; event_mode=false)
                     available_bytes=bem_backend == :metal ? metal_sweep_memory_available() : nothing,
                     eligible=lane_eligible,
                 )
-                if lane_plan.enabled && frequency_index < lane_frequency_count && !cancel_requested()
-                    lane_build = spawn_lane_build(frequency_index + 1)
-                end
+                queue_lane_builds(frequency_index)
             end
             # Under the FEM lane the producer starts after the first frequency: the lane leaves the BEM
             # stage as the part it cannot hide (`coupled_sweep_pipeline_plan`, `fem_lane`).
@@ -4169,8 +4173,7 @@ function solve_request_impl(request; event_mode=false)
         lane_aborted[] = true
         foreach(notify, lane_fem_done)
         foreach(notify, lane_solve_done)
-        for lane_task in (lane_next, lane_build)
-            lane_task === nothing && continue
+        for (_, lane_task) in sort!(collect(lane_builds); by=first)
             try
                 built = fetch(lane_task)
                 built === nothing ||
@@ -4178,8 +4181,7 @@ function solve_request_impl(request; event_mode=false)
             catch
             end
         end
-        lane_next = nothing
-        lane_build = nothing
+        empty!(lane_builds)
         # Before the cache: the producer assembles from the cache's device buffers.
         shutdown_sweep_assembly_pipeline!(sweep_pipeline, release_pipelined_operators)
         if coupled_system !== nothing
