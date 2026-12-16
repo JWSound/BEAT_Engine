@@ -71,6 +71,12 @@ def validate_worker_ready(info: dict) -> None:
                 isinstance(values, list) and all(isinstance(value, str) and bool(value.strip()) for value in values),
                 f"invalid {name} capabilities; expected a list of non-empty strings.",
             )
+    if "cuda_screening_modes" in info:
+        modes = info["cuda_screening_modes"]
+        _require(
+            isinstance(modes, list) and all(isinstance(mode, str) and mode for mode in modes),
+            "invalid cuda_screening_modes capabilities.",
+        )
     if "optional_output_quantities" in info:
         quantities = info["optional_output_quantities"]
         _require(
@@ -95,6 +101,12 @@ def negotiate_submission(info: dict, request: dict, operation: str) -> dict:
         return command
     if operation == "solve":
         validate_solve_request(request)
+        mode = request["solver_options"].get("cuda_screening", "off")
+        if mode != "off":
+            _require(
+                mode in info.get("cuda_screening_modes", []),
+                f"CUDA screening mode {mode!r} is unavailable.",
+            )
         if any(c["kind"] == "incident_plane_wave" for c in request["compiled_system"]["components"]):
             backend = request["solver_options"].get("bem_backend", "cpu")
             _require(

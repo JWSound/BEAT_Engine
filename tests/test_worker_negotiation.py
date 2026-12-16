@@ -29,6 +29,15 @@ def payload():
     return json.loads((CONTRACT / "example-exterior-request.json").read_text())
 
 
+def test_screening_modes_require_capability(ready, payload):
+    payload["solver_options"]["cuda_screening"] = "sparse"
+    with pytest.raises(WorkerCompatibilityError, match="CUDA screening"):
+        negotiate_submission(ready, payload, "solve")
+    ready["cuda_screening_modes"] = "sparse"
+    with pytest.raises(WorkerCompatibilityError, match="invalid cuda_screening"):
+        validate_worker_ready(ready)
+
+
 def enable_wall_loss(payload):
     system = payload["compiled_system"]
     system["regions"][0]["kind"] = "bounded_air"
