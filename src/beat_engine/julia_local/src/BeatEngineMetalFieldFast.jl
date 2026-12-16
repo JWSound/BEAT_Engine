@@ -278,8 +278,10 @@ function evaluate_galerkin_field_metal_multi(eval_points, mesh::BoundaryMesh{T},
     first_drive = 1
     while first_drive <= drive_count
         last_drive = min(drive_count, first_drive + _METAL_FIELD_PASS_DRIVES - 1)
-        results[first_drive:last_drive] = _metal_fast_field_pass(eval_points, pressures[first_drive:last_drive],
-                                                                 neumanns[first_drive:last_drive], Float32(k), cache)
+        drives = first_drive:last_drive
+        results[drives] = metal_urgent() do
+            _metal_fast_field_pass(eval_points, pressures[drives], neumanns[drives], Float32(k), cache)
+        end
         first_drive = last_drive + 1
     end
     return results

@@ -104,6 +104,7 @@ function _launch_metal_coupled_pair_kernels!(lhs, rhs_operator, blocks, cache::M
             groupsize=groupsize,
         )
         stamp = _metal_gather_stage!("fused_lhs", timed, stamp)
+        metal_give_way()
     end
     return nothing
 end
