@@ -331,7 +331,7 @@ function RefinedDenseLU(matrix::Matrix{ComplexF64}; correction::Union{Nothing,Fl
         refined = RefinedDenseLU(matrix, scan.inf_norm, nothing, nothing, 0, nothing, NaN, nothing, :none)
         scan.max_abs > floatmax(Float32) &&
             return _dense_fall_back!(refined, "an entry is outside the Float32 range")
-        narrowed = ComplexF32.(matrix)
+        narrowed = _narrowed_copy(matrix)
     else
         # The products enter only the Float32 copy. Its norm stands in for the full matrix's in the
         # stopping test. The two differ by the Float32 rounding of the products, about
@@ -364,6 +364,8 @@ function RefinedDenseLU(matrix::Matrix{ComplexF64}; correction::Union{Nothing,Fl
     return refined
 end
 
+_narrowed_copy(matrix::Matrix{ComplexF64}) = copyto!(BeatEngineCore.take_host_matrix(ComplexF32, size(matrix)...), matrix)
+
 """
     _narrowed_with_flux_products(matrix, correction) -> Matrix{ComplexF32}
 
@@ -372,7 +374,7 @@ columns, formed in Float32 (one `cgemm` per part through `_host_gemm!`). `+=`: t
 vertices from different FEM domains may share a BEM column.
 """
 function _narrowed_with_flux_products(matrix::Matrix{ComplexF64}, correction::FluxProductCorrection)
-    narrowed = ComplexF32.(matrix)
+    narrowed = _narrowed_copy(matrix)
     for part in correction.parts
         product = Matrix{ComplexF32}(undef, length(correction.rows), length(part.columns))
         _host_gemm!(product, _coupling32(part), ComplexF32.(part.schur), one(ComplexF32), zero(ComplexF32))
@@ -1009,13 +1011,14 @@ as one real panel.
 function _mass_block_solve(block, rhs::AbstractMatrix)
     if block.kind == :cholmod
         rows, columns = size(rhs)
-        panel = Matrix{Float64}(undef, rows, 2 * columns)
+        panel = BeatEngineCore.take_host_matrix(Float64, rows, 2 * columns)
         @inbounds for column in 1:columns, row in 1:rows
             value = rhs[row, column]
             panel[row, column] = real(value)
             panel[row, columns + column] = imag(value)
         end
         solved = block.factor \ panel
+        BeatEngineCore.give_host_matrix!(panel)
         result = Matrix{ComplexF64}(undef, rows, columns)
         @inbounds for column in 1:columns, row in 1:rows
             result[row, column] = complex(solved[row, column], solved[row, columns + column])
@@ -1098,8 +1101,12 @@ function _flux_mass_presolve(operator, schur::AbstractMatrix, motion_columns::Ab
         end
     end
     schur_blocks = map(operator.blocks) do block
-        local_schur = _split_timed!(() -> ComplexF64.(schur[block.rows, block.rows]), split, :schur_convert)
-        _split_timed!(() -> _mass_block_solve(block, local_schur), split, :mass_solve)
+        local_schur = _split_timed!(split, :schur_convert) do
+            copyto!(BeatEngineCore.take_host_matrix(ComplexF64, length(block.rows), length(block.rows)), view(schur, block.rows, block.rows))
+        end
+        solved = _split_timed!(() -> _mass_block_solve(block, local_schur), split, :mass_solve)
+        BeatEngineCore.give_host_matrix!(local_schur)
+        solved
     end
     motion_solution = _split_timed!(() -> _interface_mass_apply(operator, motion_columns), split, :mass_solve)
     return (schur_blocks=schur_blocks, motion_solution=motion_solution, split=split)
@@ -1982,6 +1989,7 @@ function prepare_condensed_coupled_cache(
 end
 
 function release_condensed_coupled_cache!(cache)
+    BeatEngineCore.empty_host_matrix_pool!()
     if hasproperty(cache, :metal_combined_identity_store)
         lock(cache.metal_combined_identity_lock) do
             for identity in values(cache.metal_combined_identity_store)
@@ -2141,7 +2149,13 @@ function _combine_condensed_bem_operators!(operators, prepared, wavenumber)
             host = BeatEngineCore.metal_host_coupled_burton_miller(operators.combined)
             bem_flux = prepared.interface_operators.bem_flux
             size(host.c, 2) == size(bem_flux, 1) || error("Metal combined flux map must have one row per DP0 dof.")
-            return copy(host.a), -host.c, host.c * Complex{typeof(wavenumber)}.(bem_flux)
+            S = Complex{typeof(wavenumber)}
+            bem_lhs = BeatEngineCore.take_host_matrix(S, size(host.a)...)
+            bem_rhs_operator = BeatEngineCore.take_host_matrix(S, size(host.c)...)
+            copyto!(bem_lhs, host.a)
+            bem_rhs_operator .= .-host.c
+            bem_interface_block = mul!(BeatEngineCore.take_host_matrix(S, size(host.c, 1), size(bem_flux, 2)), host.c, S.(bem_flux))
+            return bem_lhs, bem_rhs_operator, bem_interface_block
         finally
             BeatEngineCore.release_metal_coupled_burton_miller!(operators.combined)
         end
@@ -2449,6 +2463,7 @@ function build_condensed_coupled_system(
         mass_in_fem_stage = interface_elimination == :flux && _interface_mass_overlap_enabled(bem_backend)
     end
     fem_task_s = Ref(0.0)
+    pooled_matrices = Matrix[]
     fem_stage = () -> begin
         fem_task_started = time_ns()
         stage_condensation = _build_condensation(
@@ -2509,9 +2524,15 @@ function build_condensed_coupled_system(
         # Replay the frozen operating flux without changing the coupled state.
         # Preserve host matrices before accelerator assembly storage is released.
         interface_radiation_replay = retain_interface_radiation ? (
-            factorization=lu(Array(bem_lhs)),
-            interface_block=Array(bem_interface_block),
+            factorization=prepared.bem_backend == :metal ?
+                lu!(copyto!(BeatEngineCore.take_host_matrix(eltype(bem_lhs), size(bem_lhs)...), bem_lhs)) : lu(Array(bem_lhs)),
+            # Read-only from here on, as everywhere in the build.
+            interface_block=bem_interface_block,
         ) : nothing
+        # Its products above were the operator's last use.
+        prepared.bem_backend == :metal && bem_rhs_operator isa Matrix && BeatEngineCore.give_host_matrix!(bem_rhs_operator)
+        prepared.bem_backend == :metal && append!(pooled_matrices, [bem_lhs, bem_interface_block])
+        prepared.bem_backend == :metal && retain_interface_radiation && push!(pooled_matrices, interface_radiation_replay.factorization.factors)
         bem_matrix_s = (time_ns() - bem_matrix_started) / 1.0e9
     catch
         if !isnothing(condensation_task)
@@ -2591,7 +2612,8 @@ function build_condensed_coupled_system(
     ]
     force_factor = T[transducer.bl_n_per_a for transducer in transducers]
 
-    coupled = zeros(Complex{dense_type}, system_count, system_count)
+    coupled = fill!(BeatEngineCore.take_host_matrix(Complex{dense_type}, system_count, system_count), 0)
+    prepared.bem_backend == :metal && push!(pooled_matrices, coupled)
     refined_dense = dense_type === Float64 && T !== Float64 && _dense_refinement_enabled(bem_backend)
     flux_correction = nothing
     interface_elimination_s = 0.0
@@ -2694,7 +2716,10 @@ function build_condensed_coupled_system(
             else
                 fem_stage_presolve
             end
-            interface_block = _split_timed!(() -> ComplexF64.(bem_interface_block), elimination_split, :block_convert)
+            interface_block = _split_timed!(elimination_split, :block_convert) do
+                copyto!(BeatEngineCore.take_host_matrix(ComplexF64, size(bem_interface_block)...), bem_interface_block)
+            end
+            prepared.bem_backend == :metal && push!(pooled_matrices, interface_block)
             if refined_dense && bem_interface_block isa Matrix{ComplexF32} && _implicit_flux_products_enabled(bem_backend)
                 # The products are formed in Float32 inside the dense factorization instead.
                 flux_correction = FluxProductCorrection(
@@ -2771,6 +2796,8 @@ function build_condensed_coupled_system(
 
     coupled_factorization_started = time_ns()
     factorization = refined_dense ? RefinedDenseLU(coupled; correction=flux_correction) : lu!(coupled)
+    prepared.bem_backend == :metal && factorization isa RefinedDenseLU && !isnothing(factorization.factor) &&
+        push!(pooled_matrices, factorization.factor.factors)
     coupled_factorization_s = (time_ns() - coupled_factorization_started) / 1.0e9
 
     return (
@@ -2818,6 +2845,8 @@ function build_condensed_coupled_system(
         bem_factorization=nothing,
         bem_rhs_operator=nothing,
         interface_radiation_replay=interface_radiation_replay,
+        # Handed back for the next frequency by `release_condensed_coupled_system!`.
+        pooled_matrices=pooled_matrices,
         prescribed_bem_rhs=bem_prescribed_rhs,
         prescribed_bem_neumann=bem_prescribed_neumann,
         bem_backend=prepared.bem_backend,
@@ -2858,6 +2887,8 @@ end
 
 function release_condensed_coupled_system!(system)
     _release_condensation!(system.condensation)
+    foreach(BeatEngineCore.give_host_matrix!, system.pooled_matrices)
+    empty!(system.pooled_matrices)
     system.owns_cache && release_condensed_coupled_cache!(system.cache)
     return nothing
 end

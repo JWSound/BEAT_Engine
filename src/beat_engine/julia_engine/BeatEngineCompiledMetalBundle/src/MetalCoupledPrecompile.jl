@@ -200,6 +200,7 @@ function metal_coupled_types(; radiation_replay::Bool=false)
             factorization=LinearAlgebra.LU{ComplexF32, Matrix{ComplexF32}, Vector{Int}},
             interface_block=Matrix{ComplexF32},
         )) : Nothing,
+        pooled_matrices=Vector{Matrix},
         prescribed_bem_rhs=Matrix{ComplexF32},
         prescribed_bem_neumann=SparseArrays.SparseMatrixCSC{ComplexF32, Int},
         bem_backend=Symbol,
