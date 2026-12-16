@@ -1,138 +1,6 @@
-# Combined coupled assembly. Reuse the exterior pair arithmetic and gather
-# tables, retaining the flux coefficient as a matrix instead of applying a
-# known q. No exterior launch or solver path is changed.
-# Pair buffers hold A and -C (24 floats); final row scaling changes -C to C.
-
-function _metal_coupled_flux_gather_kernel!(
-    rhs_operator,
-    blocks,
-    elements,
-    element_positions,
-    vertex_offsets,
-    incident_elements,
-    incident_local_indices,
-    element_dp0_dofs,
-    element_count::Int32,
-    chunk_start::Int32,
-    chunk_count::Int32,
-    pair_stride::Int32,
-    p1_count::Int32,
-)
-    index = Int32(thread_position_in_grid_1d())
-    index > p1_count * chunk_count && return nothing
-    row = (index - Int32(1)) % p1_count + Int32(1)
-    trial_local = (index - Int32(1)) ÷ p1_count + Int32(1)
-    @inbounds trial_index = Int32(elements[chunk_start + trial_local - Int32(1)])
-    column_base = element_count * (trial_local - Int32(1))
-    value_re = zero(eltype(blocks))
-    value_im = zero(eltype(blocks))
-    @inbounds incident_position = Int32(vertex_offsets[row])
-    @inbounds incident_stop = Int32(vertex_offsets[row + Int32(1)]) - Int32(1)
-    while incident_position <= incident_stop
-        @inbounds test_position = Int32(element_positions[incident_elements[incident_position]])
-        @inbounds local_row = Int32(incident_local_indices[incident_position])
-        pair = test_position + column_base
-        @inbounds value_re += blocks[pair + (local_row + Int32(17)) * pair_stride]
-        @inbounds value_im += blocks[pair + (local_row + Int32(20)) * pair_stride]
-        incident_position += Int32(1)
-    end
-    coefficient = Complex(value_re, value_im)
-    @inbounds dp0_column = Int32(element_dp0_dofs[trial_index])
-    @inbounds rhs_operator[row + (dp0_column - Int32(1)) * p1_count] += coefficient
-    return nothing
-end
-
-function _launch_metal_coupled_pair_kernels!(lhs, rhs_operator, blocks, cache::MetalRegularAssemblyCache, k)
-    element_count = length(cache.element_indices)
-    element_count == 0 && return nothing
-    rule_count = cache.rule_count
-    rule_count in (1, 3, 6) || error("Fused Metal assembly expects a 1-, 3-, or 6-point triangle rule; got $(rule_count).")
-    T = typeof(k)
-    tables = _metal_fused_gather_tables(cache)
-    chunk_size = tables.chunk_size
-    pair_stride = Int32(element_count * chunk_size)
-    groupsize = _metal_kernel_groupsize()
-    p1_count = Int32(cache.p1_dof_count)
-    timed = get(ENV, "BLAB_METAL_GATHER_TIMING", "0") == "1"
-    timed && Metal.synchronize()
-    stamp = time()
-    for chunk in 1:tables.chunk_count
-        chunk_start = (chunk - 1) * chunk_size + 1
-        chunk_count = min(chunk_size, element_count - chunk_start + 1)
-        # One launch writes every pair block of the chunk, summed over the direct pair and its
-        # symmetry images. The gathers take no transform.
-        _launch_metal_coupled_pair_blocks!(blocks, cache, k, chunk_start, chunk_count)
-        stamp = _metal_gather_stage!("fused_pairs", timed, stamp)
-        _metal_launch(
-            _metal_coupled_flux_gather_kernel!,
-            cache.p1_dof_count * chunk_count,
-            rhs_operator,
-            blocks,
-            tables.elements,
-            tables.element_positions,
-            cache.vertex_offsets,
-            cache.incident_elements,
-            cache.incident_local_indices,
-            cache.element_dp0_dofs,
-            Int32(element_count),
-            Int32(chunk_start),
-            Int32(chunk_count),
-            pair_stride,
-            p1_count;
-            groupsize=groupsize,
-        )
-        stamp = _metal_gather_stage!("fused_rhs", timed, stamp)
-        node_start = tables.chunk_node_offsets[chunk]
-        node_count = tables.chunk_node_offsets[chunk + 1] - node_start
-        _metal_launch(
-            _metal_fused_lhs_gather_kernel!,
-            cache.p1_dof_count * node_count,
-            lhs,
-            blocks,
-            tables.element_positions,
-            cache.vertex_offsets,
-            cache.incident_elements,
-            cache.incident_local_indices,
-            tables.chunk_nodes,
-            tables.inc_offsets,
-            tables.inc_packed,
-            Int32(node_start),
-            Int32(node_count),
-            Int32(element_count),
-            pair_stride,
-            p1_count;
-            groupsize=groupsize,
-        )
-        stamp = _metal_gather_stage!("fused_lhs", timed, stamp)
-        metal_give_way()
-    end
-    return nothing
-end
-
-# The pair blocks of one chunk, the direct pass and every symmetry image summed.
-function _launch_metal_coupled_pair_blocks!(blocks, cache::MetalRegularAssemblyCache, k, chunk_start::Int, chunk_count::Int)
-    element_count = length(cache.element_indices)
-    tables = _metal_fused_gather_tables(cache)
-    packed = _metal_packed_pair_tables_for(cache)
-    pair_stride = Int32(element_count * tables.chunk_size)
-    tile_x, tile_y = _metal_atomic_tile()
-    image_signs = [Float32.((t.signs[1], t.signs[2], t.signs[3], t.determinant)) for t in cache.image_transforms]
-    length(image_signs) <= 3 || error("The coupled pair kernel takes at most three symmetry images.")
-    images = Val(((1.0f0, 1.0f0, 1.0f0, 1.0f0), image_signs...))
-    skips = Any[(cache.vertex_offsets, cache.incident_elements)]
-    append!(skips, ((c.pair_offsets, c.trial_indices) for c in cache.image_singular_caches))
-    while length(skips) < 4
-        push!(skips, first(skips))   # never read: the kernel stops at its image count
-    end
-    Metal.@metal threads=(tile_x, tile_y) groups=(cld(element_count, tile_x), cld(chunk_count, tile_y)) _metal_coupled_image_blocks_kernel!(
-        blocks, packed.points4, packed.normals4, cache.areas, packed.curls4, cache.faces, tables.elements,
-        cache.rule_points, cache.rule_weights,
-        Int32(element_count), Int32(chunk_start), Int32(chunk_count), pair_stride,
-        k, inv(k), Int32(cache.face_count), Val(packed.rule), Val(cache.rule_count), images,
-        skips[1]..., skips[2]..., skips[3]..., skips[4]...,
-    )
-    return nothing
-end
+# Combined coupled assembly. The regular pairs are in BeatEngineMetalPatchPairs.jl; the singular
+# kernels are the exterior path's, retaining the flux coefficient as a matrix instead of applying a
+# known q. Both produce A and -C; final row scaling changes -C to C.
 
 function _launch_metal_coupled_singular_kernels!(
     lhs,
@@ -237,9 +105,9 @@ end
 
 Retain A (P1 x P1) and C (P1 x DP0) using the exterior fused pair arithmetic.
 The signed wavenumber, image normals/curls, direct and image Duffy rules, and
-symmetry weights follow the existing exterior path. Regular images add into the
-direct pass's pair blocks, so each chunk is gathered once; singular images use
-separate launches.
+symmetry weights follow the existing exterior path. Regular pairs are
+evaluated with all their images and summed by patches (BeatEngineMetalPatchPairs.jl);
+singular images use separate launches.
 Returned device storage belongs to the caller, including on private storage.
 """
 function assemble_coupled_burton_miller_metal(
@@ -258,14 +126,14 @@ function assemble_coupled_burton_miller_metal(
     succeeded = false
     try
         storage = metal_operator_storage_mode()
-        # Pair buffer for one gather chunk (24 floats per pair), owned by this assembly while it runs.
+        # Pair blocks and patch sums of one chunk, owned by this assembly while it runs.
         if !isempty(cache.element_indices)
-            tables = _metal_fused_gather_tables(cache)
-            blocks = _take_metal_pair_scratch(cache, tables)
+            tables = _metal_patch_tables_for(cache)
+            blocks = _take_metal_pair_scratch(_metal_patch_scratch_length(tables))
         end
         a = Metal.zeros(Complex{T}, prepared.p1.global_dof_count, prepared.p1.global_dof_count; storage=storage)
         c = Metal.zeros(Complex{T}, prepared.p1.global_dof_count, prepared.dp0.global_dof_count; storage=storage)
-        _launch_metal_coupled_pair_kernels!(a, c, blocks, cache, signed_k)
+        blocks === nothing || _launch_metal_coupled_patch_kernels!(a, c, blocks, cache, signed_k)
         # Singular compact blocks carry A and -C too; reuse the P1/DP0 map,
         # with one owner per cell instead of the exterior known-flux row map.
         _launch_metal_coupled_singular_kernels!(a, c, cache, prepared.device_singular_cache, signed_k)

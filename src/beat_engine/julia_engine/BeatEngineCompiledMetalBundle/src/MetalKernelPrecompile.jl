@@ -26,13 +26,15 @@ function metal_launch_rules()
         core._metal_singular_fused_blocks_kernel! => rule((), :coupled),
         core._metal_singular_pair_gather_kernel! => rule((1, 2), :coupled),
         # Fused exterior assembly; the combined A/C coupled path (the Metal coupled
-        # default) reuses its left-hand-side and singular kernels.
+        # default) sums its regular pairs by patches and reuses the singular kernels.
         core._metal_fused_pair_blocks_kernel! => rule((), :exterior; grid=pair_grid),
-        core._metal_coupled_image_blocks_kernel! => rule((), :coupled; grid=pair_grid),
-        core._metal_fused_lhs_gather_kernel! => rule((1,), :exterior, :coupled),
+        core._metal_fused_lhs_gather_kernel! => rule((1,), :exterior),
+        core._metal_coupled_patch_pairs_kernel! => rule((), :coupled; grid=pair_grid),
+        core._metal_coupled_patch_fold_kernel! => rule((), :coupled; grid=pair_grid),
+        core._metal_patch_lhs_gather_kernel! => rule((1,), :coupled),
+        core._metal_patch_flux_gather_kernel! => rule((1,), :coupled),
         core._metal_fused_singular_packed_kernel! => rule((), :exterior, :coupled),
         core._metal_singular_entry_gather_kernel! => rule((1,), :exterior, :coupled),
-        core._metal_coupled_flux_gather_kernel! => rule((1,), :coupled),
         core._metal_fused_rhs_gather_kernel! => rule((), :exterior),
         core._metal_fused_rhs_reduce_kernel! => rule((1,), :exterior),
         core._metal_singular_rhs_gather_kernel! => rule((1,), :exterior),

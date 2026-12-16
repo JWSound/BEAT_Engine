@@ -193,26 +193,19 @@ end
     end
 end
 
-function _metal_coupled_image_blocks_kernel!(
-    blocks, points4, normals4, areas, curls4, faces, elements, rule_points, rule_weights,
-    element_count::Int32, chunk_start::Int32, chunk_count::Int32, pair_stride::Int32,
-    k::Float32, inverse_k::Float32, face_count::Int32, rc, rv::Val{R}, images::Val{IMAGES},
+# One element pair, its images included: the 3 x 3 block of A (column-major) and the 3 rows of -C.
+@inline function _metal_image_pair_blocks(
+    test_index::Int32, trial_index::Int32, points4, normals4, areas, curls4, faces, rule_points, rule_weights,
+    k::Float32, inverse_k::Float32, face_count::Int32, rc, rv::Val{R}, images::Val{IMAGES}, near::UInt8,
     offsets1, trials1, offsets2, trials2, offsets3, trials3, offsets4, trials4,
 ) where {R,IMAGES}
-    position = thread_position_in_grid_2d()
-    test_position = Int32(position.x)
-    trial_local = Int32(position.y)
-    (test_position > element_count || trial_local > chunk_count) && return nothing
     @inbounds begin
-        test_index = Int32(elements[test_position])
-        trial_index = Int32(elements[chunk_start+trial_local-Int32(1)])
-        base = test_position + element_count * (trial_local - Int32(1))
         count = length(IMAGES)
         skipped = (
-            _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets1, trials1, Int32(0)),
-            count >= 2 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets2, trials2, Int32(1)),
-            count >= 3 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets3, trials3, Int32(1)),
-            count >= 4 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets4, trials4, Int32(1)),
+            near & 0x01 != 0x00 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets1, trials1, Int32(0)),
+            count >= 2 && near & 0x02 != 0x00 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets2, trials2, Int32(1)),
+            count >= 3 && near & 0x04 != 0x00 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets3, trials3, Int32(1)),
+            count >= 4 && near & 0x08 != 0x00 && _metal_pair_is_skipped(faces, face_count, test_index, trial_index, offsets4, trials4, Int32(1)),
         )
         tn, rn = normals4[test_index], normals4[trial_index]
         test_normal = (tn[1].value, tn[2].value, tn[3].value)
@@ -241,32 +234,20 @@ function _metal_coupled_image_blocks_kernel!(
         g_im *= inverse_k
         test_row, trial_row = (test_index - Int32(1)) * Int32(3), (trial_index - Int32(1)) * Int32(3)
         t1, t2, t3 = curls4[test_row+Int32(1)], curls4[test_row+Int32(2)], curls4[test_row+Int32(3)]
-        column = Int32(0)
-        while column < Int32(3)
-            r = curls4[trial_row+column+Int32(1)]
-            w_re = SVector(r[1].value * g_re[1], r[2].value * g_re[2], r[3].value * g_re[3])
-            w_im = SVector(r[1].value * g_im[1], r[2].value * g_im[2], r[3].value * g_im[3])
-            first = Int32(3) * column
-            _metal_store_curl_row!(blocks, base, pair_stride, first, t1, w_re, w_im, lhs_re[first+Int32(1)], lhs_im[first+Int32(1)])
-            _metal_store_curl_row!(blocks, base, pair_stride, first + Int32(1), t2, w_re, w_im, lhs_re[first+Int32(2)], lhs_im[first+Int32(2)])
-            _metal_store_curl_row!(blocks, base, pair_stride, first + Int32(2), t3, w_re, w_im, lhs_re[first+Int32(3)], lhs_im[first+Int32(3)])
-            column += Int32(1)
-        end
-        _metal_store_block!(blocks, base, pair_stride, Int32(18), rhs_re)
-        _metal_store_block!(blocks, base, pair_stride, Int32(21), rhs_im)
+        r1, r2, r3 = curls4[trial_row+Int32(1)], curls4[trial_row+Int32(2)], curls4[trial_row+Int32(3)]
+        c1, c2, c3 = _metal_curl_column(t1, t2, t3, r1, g_re), _metal_curl_column(t1, t2, t3, r2, g_re), _metal_curl_column(t1, t2, t3, r3, g_re)
+        d1, d2, d3 = _metal_curl_column(t1, t2, t3, r1, g_im), _metal_curl_column(t1, t2, t3, r2, g_im), _metal_curl_column(t1, t2, t3, r3, g_im)
+        return lhs_re - vcat(d1, d2, d3), lhs_im + vcat(c1, c2, c3), rhs_re, rhs_im
     end
-    return nothing
+end
+
+@inline function _metal_curl_column(t1, t2, t3, r, g)
+    x, y, z = r[1].value * g[1], r[2].value * g[2], r[3].value * g[3]
+    return SVector(t1[1].value * x + t1[2].value * y + t1[3].value * z, t2[1].value * x + t2[2].value * y + t2[3].value * z,
+        t3[1].value * x + t3[2].value * y + t3[3].value * z)
 end
 
 @inline _metal_load_points(points4, offset, ::Val{R}) where {R} = ntuple(q -> (@inbounds points4[offset+Int32(q)]), Val(R))
-
-@inline function _metal_store_curl_row!(blocks, base, stride, component, t, w_re, w_im, re, im)
-    @inbounds begin
-        blocks[base+component*stride] = re - (t[1].value * w_im[1] + t[2].value * w_im[2] + t[3].value * w_im[3])
-        blocks[base+(component+Int32(9))*stride] = im + (t[1].value * w_re[1] + t[2].value * w_re[2] + t[3].value * w_re[3])
-    end
-    return nothing
-end
 
 @inline function _metal_add_block!(blocks, base::Int32, stride::Int32, offset::Int32, values::SVector{N,T}) where {N,T}
     i = 1

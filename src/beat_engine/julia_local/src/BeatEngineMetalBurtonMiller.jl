@@ -141,8 +141,10 @@ function _swap_metal_spare_pair_scratch!(next)
     end
 end
 
-function _take_metal_pair_scratch(cache::MetalRegularAssemblyCache, tables::MetalFusedGatherTables)
-    count = _METAL_FUSED_COMPONENTS * length(cache.element_indices) * tables.chunk_size
+_take_metal_pair_scratch(cache::MetalRegularAssemblyCache, tables::MetalFusedGatherTables) =
+    _take_metal_pair_scratch(_METAL_FUSED_COMPONENTS * length(cache.element_indices) * tables.chunk_size)
+
+function _take_metal_pair_scratch(count::Integer)
     spare = _swap_metal_spare_pair_scratch!(nothing)
     if spare !== nothing
         length(spare) == count && return spare

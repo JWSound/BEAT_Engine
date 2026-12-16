@@ -422,9 +422,9 @@ function metal_coupled_host_signatures(types)
     # singular drivers with the production storage modes, and the table caches they fill.
     shared_matrix = Metal.MtlArray{ComplexF32, 2, Metal.SharedStorage}
     private_vector(T) = Metal.MtlArray{T, 1, Metal.PrivateStorage}
-    add(core._launch_metal_coupled_pair_kernels!,
+    add(core._launch_metal_coupled_patch_kernels!,
         (shared_matrix, shared_matrix, private_vector(Float32), regular, Float32))
-    add(core._launch_metal_coupled_pair_blocks!, (private_vector(Float32), regular, Float32, Int, Int))
+    add(core._metal_patch_tables_for, (regular,))
     add(core._launch_metal_coupled_singular_kernels!, (shared_matrix, shared_matrix, regular, singular, Float32))
     add(core._launch_metal_coupled_singular_kernels!,
         (shared_matrix, shared_matrix, regular, singular, Float32, core.SymmetryTransform))
