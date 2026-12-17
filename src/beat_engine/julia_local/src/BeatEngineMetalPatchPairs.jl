@@ -269,7 +269,11 @@ _metal_patch_scratch_length(tables::MetalPatchTables) = sum(_metal_patch_scratch
 
 function _metal_patch_scratch_parts(scratch, tables::MetalPatchTables)
     blocks, a_sums, c_sums = _metal_patch_scratch_lengths(tables)
-    part(first, count) = reinterpret(ComplexF32, view(scratch, first+1:first+2*count))
+    function part(first, count)
+        piece = view(scratch, first+1:first+2*count)
+        # Without this a garbage collection here may finalize `piece`, which frees the reference being read.
+        return GC.@preserve piece reinterpret(ComplexF32, piece)
+    end
     return view(scratch, 1:blocks), part(blocks, a_sums), part(blocks + 2 * a_sums, c_sums)
 end
 
