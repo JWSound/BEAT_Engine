@@ -273,7 +273,8 @@ function evaluate_galerkin_field_metal(
     point_count == 0 && return return_device ? MtlArray(Complex{T}[]) : Complex{T}[]
     _require_metal!()
     if T === Float32
-        return _evaluate_galerkin_field_metal_fast(eval_points, pressure, q_neumann, k, cache; return_device=return_device)
+        return metal_urgent(_evaluate_galerkin_field_metal_fast, eval_points, pressure, q_neumann, k, cache;
+                            return_device=return_device)
     end
     d_eval_points = MtlArray(_metal_eval_point_arrays(eval_points, T))
     pressure_on_device = pressure isa MtlArray

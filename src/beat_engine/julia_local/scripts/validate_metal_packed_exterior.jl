@@ -41,6 +41,21 @@ try
         for _ in 1:3
             @test fetch.([Threads.@spawn assemble(i) for i in 1:2]) == sequential
         end
+        # One spare buffer outlives the assemblies. Its old contents must not reach the next result.
+        spare = Engine._metal_spare_pair_scratch[]
+        @test spare !== nothing
+        fill!(spare, NaN32)
+        metal.synchronize()
+        @test assemble(1) == sequential[1]
+        @test Engine._metal_spare_pair_scratch[] === spare
+        # Two assemblies at once get different buffers, and only one is kept.
+        tables = cache.fused_gather_tables[]
+        first_blocks = Engine._take_metal_pair_scratch(cache, tables)
+        second_blocks = Engine._take_metal_pair_scratch(cache, tables)
+        @test first_blocks === spare && second_blocks !== spare
+        Engine._return_metal_pair_scratch!(first_blocks)
+        Engine._return_metal_pair_scratch!(second_blocks)
+        @test Engine._metal_spare_pair_scratch[] === second_blocks
     end
     @testset "packed multi-drive field" begin
         pressures = [complex.(randn(Float32, length(mesh.vertices)), randn(Float32, length(mesh.vertices))) for _ in 1:9]
@@ -82,3 +97,4 @@ finally
     release_metal_singular_correction_cache!(dsingular)
     release_metal_regular_assembly_cache!(cache)
 end
+@test Engine._metal_spare_pair_scratch[] === nothing

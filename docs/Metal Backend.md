@@ -152,9 +152,12 @@ existing exterior fused path does. Interface orientation, FEM condensation,
 MUMPS, dense refinement and pivoted LU remain unchanged.
 
 Regular pairs accumulate 24 real components (nine complex A entries and three
-complex -C entries), rather than 48 for S/D/adjD/H. The same fused pair buffer,
-trial chunks and deterministic P1 gather are reused. A new gather retains each
-DP0 column with one owner per cell. Singular pairs use the existing fused Duffy
+complex -C entries), rather than 48 for S/D/adjD/H. One kernel call sums a pair
+over the direct term and its symmetry images. The elements are ordered into
+patches of 16 neighbours (`BeatEngineMetalPatchPairs.jl`): the pair kernel writes
+one block per patch pair, a fold kernel adds each block up per patch vertex, and
+a last gather adds the patch vertices into A and C. Every cell has one writer, so
+the result is reproducible. Singular pairs use the existing fused Duffy
 blocks, with the existing P1/P1 and P1/DP0 correction maps and deterministic
 entry gather. Direct and image-singular pairs use the same skip rules, reflected
 normal/curl signs and quadrature as the operator path. Operator row weights
@@ -182,10 +185,13 @@ prescribed blocks, where I is the interface column count. Retaining C costs
 `N*F` rather than only `N*I`; this first step avoids adding a new Metal sparse
 projection kernel and keeps the host projections identical to the reference.
 Device projection could reduce host bandwidth further when I is much smaller
-than F. **Symmetry images still use separate pair launches and gathers**,
-following the existing Metal exterior machinery; fusing multiple images into
-one accumulator set remains future work. This is a smaller port than CUDA's
-fully image-fused, device-projected implementation.
+than F.
+
+The assembly waits between its chunks while the sweep needs the GPU for field
+passes (`BeatEngineMetalPriority.jl`), since the GPU would otherwise share itself
+between the two. The sweep also hands its large host matrices from one frequency
+to the next (`BeatEngineHostPool.jl`) instead of leaving them to the garbage
+collector; they are freed with the condensed cache.
 
 `auto` selects combined for Float32, native assembly, `pair_gather`, native
 singular correction, gather write-back, 1/3/6-point triangle rules and `off`,
@@ -827,9 +833,9 @@ Normal application use does not require these environment variables.
 | `BLAB_METAL_REGULAR_KERNEL_MODE` | `pair_gather` | Use `pair_atomic` for the fused atomic kernel, `pair_owned` for the deterministic colored kernels, or `entry_owned` as the correctness reference. |
 | `BLAB_METAL_SINGULAR_MODE` | `native` | Use `host` to compute the Duffy singular corrections on the CPU and add them to the device operators, separating kernel defects from rule defects. |
 | `BLAB_METAL_KERNEL_GROUPSIZE` | `256` | Threads per threadgroup for the one-dimensional assembly kernels. |
-| `BLAB_METAL_ATOMIC_TILE` | `16x16` | Threadgroup shape (test, trial) of the two-dimensional pair kernels. |
-| `BLAB_METAL_GATHER_BUDGET_MB` | `512` | Device memory for the pair-block buffer; sets the trial chunk size of `pair_gather`. `BLAB_METAL_GATHER_CHUNK` overrides the chunk size directly. |
-| `BLAB_METAL_GATHER_TIMING` | `0` | Set to `1` to synchronize after each `pair_gather` stage and report `metal_native_gather_*` timings (slower). |
+| `BLAB_METAL_ATOMIC_TILE` | `16x16` | Threadgroup shape (test, trial) of the two-dimensional pair kernels, except the coupled patch kernel, which is fixed at 16x16. |
+| `BLAB_METAL_GATHER_BUDGET_MB` | `512` | Device memory for the pair-block buffer; sets the trial chunk size of `pair_gather`. The fused exterior and combined coupled assemblies keep one such buffer between frequencies and free it with the geometry cache. `BLAB_METAL_GATHER_CHUNK` overrides the chunk size directly, in trial elements; the coupled assembly rounds it up to patches of 16. |
+| `BLAB_METAL_GATHER_TIMING` | `0` | Set to `1` to synchronize after each `pair_gather` stage and report `metal_native_gather_*` timings (slower). The coupled patch assembly does not report them. |
 | `BLAB_METAL_SINGULAR_PARTS` | `4` | Ranges each singular pair's Duffy rule is split into across threads. |
 | `BLAB_METAL_SINGULAR_WRITEBACK` | `gather` | How the singular blocks reach the operators. `gather` owns one dense cell per thread and is reproducible; `scatter` is the older one-thread-per-pair atomic write-back, kept for comparison. |
 | `BLAB_METAL_OPERATOR_STORAGE` | `shared` | Use `private` to allocate the operator matrices in private storage and copy them to the host, the pre-2026-09-02 behavior. |
@@ -841,9 +847,15 @@ Normal application use does not require these environment variables.
 | `BLAB_METAL_OVERLAP_HOST_SLOWDOWN` | `0.1` | |
 | `BLAB_METAL_ATOMIC_SCATTER` | `1` | Diagnostic for `pair_atomic` only: `0` skips the atomic scatter to time the pair arithmetic (the operators are then wrong). |
 | `BLAB_COUPLED_STAGE_OVERLAP` | `auto` | Coupled solves: `auto` runs the FEM condensation on its own thread while the GPU assembles the BEM operators; `off` runs them in sequence; `on` forces the overlap on `beat_cpu` too. Needs more than one Julia thread. |
-| `BLAB_COUPLED_SWEEP_PIPELINE` | `auto` | Coupled sweeps: `auto` assembles the next frequency's BEM operators ahead when the run's own section times predict a saving (see [Coupled sweep pipeline](#coupled-sweep-pipeline)); `on` forces it from the second frequency, `off` never. Needs more than one Julia thread. |
+| `BLAB_COUPLED_SWEEP_PIPELINE` | `auto` | Coupled sweeps: `auto` assembles the next frequency's BEM operators ahead when the run's own section times predict a saving (see [Coupled sweep pipeline](#coupled-sweep-pipeline)); `on` forces it from the second frequency (from the first while the FEM lane is on), `off` never. While the FEM lane is on, `auto` starts it as well, without its own model. Needs more than one Julia thread. |
+| `BLAB_COUPLED_FEM_LANE` | `auto` | Coupled sweeps: build the next frequency's coupled system (FEM stage, BEM matrix, dense LU) beside the current frequency's solve and fields. Bit-identical to the sequential sweep. `auto` turns it on on Metal from the first frequency and re-plans it after every frequency from the run's own section times (`coupled_fem_lane_plan`); `on` forces it, `off` never. Needs more than one Julia thread. |
+| `BLAB_COUPLED_FEM_LANE_DEPTH` | `2` | Builds the FEM lane may queue ahead, 1 to 4. Only their FEM stages overlap: a build's dense part waits for the solve before it. `1` is the earlier behavior. |
+| `BLAB_COUPLED_FEM_LANE_MIN_SAVING` | `0.10` | Smallest modelled saving, as a fraction of a sequential frequency, that keeps the FEM lane on under `auto` (the same cut-off as the sweep pipeline's). |
 | `BLAB_COUPLED_SWEEP_PIPELINE_MIN_SAVING` | `0.10` | Smallest modelled saving, as a fraction of a sequential frequency, that starts the coupled sweep pipeline under `auto`. |
 | `BLAB_COUPLED_DENSE_REFINEMENT` | `auto` on Metal and CPU, `off` on CUDA/ROCm | Coupled Float32 solves: assemble the dense system in `ComplexF64`, factor in `ComplexF32`, refine to the Float64 backward error (falls back to a `ComplexF64` LU with a reason). `1`/`auto`/`0`. |
+| `BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS` | `auto` on Metal and CPU, `off` on CUDA/ROCm | With refinement and flux elimination: form the elimination's `B_q W` products in Float32 inside the factored copy and apply them in Float64 in each residual, instead of a ComplexF64 product per frequency. `0` adds them to the Float64 matrix as before. |
+| `BLAB_COUPLED_DENSE_LU` | `auto` | Float32 LU of the refined solve: `auto` uses the blocked LU (Accelerate `cgemm` trailing updates) when Accelerate is present and the matrix is wider than one panel, `blocked` always above one panel, `lapack` Julia's `lu!`. `lapack` with `BLAB_COUPLED_IMPLICIT_FLUX_PRODUCTS=0` restores the earlier dense path exactly. |
+| `BLAB_COUPLED_DENSE_LU_PANEL` | `512` | Panel width of the blocked LU. |
 | `BLAB_COUPLED_DENSE_FLOAT64` | `off` | Coupled Float32 solves: plain `ComplexF64` dense LU instead (refinement takes precedence when both are on). |
 | `BLAB_COUPLED_FEM_FLOAT64` | `auto` on Metal, `off` elsewhere | Coupled Float32 solves: assemble the FEM stiffness, mass and bulk-loss matrices in `Float64`. |
 | `BLAB_COUPLED_TRANSDUCER_CONDENSATION` | `auto` on Metal and CPU, `off` on CUDA/ROCm | See [Coupled condensed optimizations on Metal](#coupled-condensed-optimizations-on-metal). `1`/`auto`/`0`. |
@@ -855,6 +867,8 @@ Normal application use does not require these environment variables.
 | `BLAB_COUPLED_DEMAND_RECONSTRUCTION` | `auto` on Metal and CPU, `off` on CUDA/ROCm | As above. |
 | `BLAB_COUPLED_FEM_SOLVER` | `mumps` on Metal, `umfpack` elsewhere | `umfpack` or `mumps`. |
 | `BLAB_MUMPS_BLAS` | `auto` | LP64 BLAS behind MUMPS: `auto` is Apple Accelerate on Apple Silicon and `OpenBLAS32_jll` elsewhere; `accelerate` or `openblas` asks for one. |
+| `BLAB_MUMPS_NO_PIVOTING` | `1` | MUMPS factorization without threshold pivoting (`CNTL(1)=0`); a factorization that meets a zero pivot is redone with MUMPS's default threshold. `0` restores the pivoted factorization. |
+| `BLAB_MUMPS_PERSISTENT_WORKSPACE` | `1` | MUMPS factorizations reuse one workspace buffer per solver (`WK_USER`) instead of allocating it every frequency. Bit-identical. `0` lets MUMPS allocate it. |
 | `BLAB_MUMPS_THREADS` / `BLAB_MUMPS_SOLVE_THREADS` | `4` / `1` | OpenBLAS threads for the MUMPS factorization and solve phases (Accelerate schedules its own). |
 | `BLAB_SCHUR_BLOCK` | unset | Coupled solves: pins the Schur complement right-hand-side block width, bypassing the thread-count balancing. For measurement only. |
 | `BLAB_BEAT_FUSED_BM` | `1` | Set to `0` to assemble the four operators and combine them on the host for exterior solves. Exterior `host_staged` assembly and the `host` singular mode take the four-operator path. Condensed coupled solves use `BLAB_METAL_COUPLED_BEM_ASSEMBLY`. |

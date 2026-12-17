@@ -76,7 +76,7 @@ the shared workload's `radiation=true` request (run by both bundles, and by
 the two coverage gates) exercises the same output. The combined A/C assembly
 (the Metal coupled default) has its own pair and singular launch drivers,
 packed-table caches, final scaling broadcasts (with and without symmetry) and kernels
-(`_metal_coupled_flux_gather_kernel!`, the packed singular groups by point
+(the patch pair, fold and gather kernels, the packed singular groups by point
 count); the kernel inventory generator solves the coupled workload request at
 orders 1/2/4 so those device signatures are cached too. Host launch storage
 modes and grid shapes for both inventories come from one table,

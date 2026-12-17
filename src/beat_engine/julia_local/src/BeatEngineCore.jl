@@ -162,6 +162,8 @@ export BoundaryMesh,
     sweep_overlap_saving_seconds,
     coupled_sweep_pipeline_saving_seconds,
     coupled_sweep_pipeline_plan,
+    coupled_fem_lane_saving_seconds,
+    coupled_fem_lane_plan,
     surface_curls,
     scatter_element_block!,
     burton_miller_neumann_matrices,
@@ -1812,6 +1814,7 @@ end
 include(joinpath(@__DIR__, "BeatEngineFieldGradient.jl"))
 include(joinpath(@__DIR__, "BeatEngineDenseSolve.jl"))
 include(joinpath(@__DIR__, "BeatEngineSweepOverlap.jl"))
+include(joinpath(@__DIR__, "BeatEngineHostPool.jl"))
 include(joinpath(@__DIR__, "BeatEngineCpu.jl"))
 
 if CUDA_MODULE !== nothing

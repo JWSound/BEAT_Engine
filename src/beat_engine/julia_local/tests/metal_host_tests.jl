@@ -33,14 +33,14 @@ include(joinpath(@__DIR__, "compiled_metal_worker_tests.jl"))
         core._metal_regular_pair_blocks_kernel!, core._metal_gather_slp_adjoint_kernel!,
         core._metal_gather_dlp_hyp_kernel!, core._metal_singular_fused_blocks_kernel!,
         core._metal_singular_pair_gather_kernel!,
-        core._metal_fused_pair_blocks_kernel!, core._metal_coupled_flux_gather_kernel!,
-        core._metal_fused_lhs_gather_kernel!, core._metal_fused_singular_packed_kernel!,
-        core._metal_singular_entry_gather_kernel!))
+        core._metal_coupled_patch_pairs_kernel!, core._metal_coupled_patch_fold_kernel!,
+        core._metal_patch_lhs_gather_kernel!, core._metal_patch_flux_gather_kernel!,
+        core._metal_fused_singular_packed_kernel!, core._metal_singular_entry_gather_kernel!,
+        core._metal_scale_rows_kernel!, core._metal_scale_kernel!, core._metal_add_kernel!))
     coupled_rules = Set(f for (f, rule) in rules if :coupled in rule.paths)
     # Every coupled kernel in the shared launch table has generated device signatures.
     @test Set(f for (f, _, _, _) in launches) == coupled_rules
     @test coupled_rules == expected_coupled
-    @test core._metal_coupled_flux_gather_kernel! in keys(rules)
     # The exterior host inventory takes its launches from the same table. Some exterior
     # rules cover diagnostic modes the generated inventory does not record, so this is a subset.
     exterior = Set(f for (f, _, _, _) in bundle.metal_launch_types(:exterior))
