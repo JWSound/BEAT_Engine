@@ -87,5 +87,14 @@
   ],
   "fem_wall_loss_scopes": [
     "boundary"
+  ],
+  "fem_region_material_models": [
+    "air",
+    "jca",
+    "jcal"
+  ],
+  "fem_region_material_frames": [
+    "rigid",
+    "limp"
   ]
 }
