@@ -1712,6 +1712,111 @@ end
     @test_throws ArgumentError refined \ bad_rhs
 end
 
+@testset "Blocked Float32 LU and implicit flux products" begin
+    CC = BeatEngineCoupledCondensed
+    Random.seed!(20261209)
+    relative(reference, candidate) = norm(candidate - reference) / norm(reference)
+    # More than two panels, the last one partial; pivots chosen across panels.
+    n = 1100
+    dense32 = randn(ComplexF32, n, n)
+    blocked = CC._blocked_lu!(copy(dense32))
+    @test issuccess(blocked)
+    unblocked = lu!(copy(dense32); check=false)
+    # Backward stable like LAPACK's: the reconstruction error is a small multiple of sqrt(n) eps.
+    # (Its ratio to `lu!`'s error varies with the BLAS thread count, 1.1x to 2.4x.)
+    @test relative(dense32[unblocked.p, :], unblocked.L * unblocked.U) <= 8 * sqrt(n) * eps(Float32)
+    @test relative(dense32[blocked.p, :], blocked.L * blocked.U) <= 8 * sqrt(n) * eps(Float32)
+    rhs32 = randn(ComplexF32, n, 2)
+    @test relative(lu(ComplexF64.(dense32)) \ ComplexF64.(rhs32), ComplexF64.(blocked \ rhs32)) < 1e-3
+    # A zero column is reported as LAPACK does (the first zero pivot), not hidden.
+    singular32 = copy(dense32); singular32[:, 700] .= 0
+    @test CC._blocked_lu!(singular32).info == 700
+    # One panel or less is plain `lu!`.
+    small = randn(ComplexF32, 300, 300)
+    @test CC._blocked_lu!(copy(small)).factors == lu!(copy(small); check=false).factors
+    # BLAB_COUPLED_DENSE_LU=lapack restores `lu!` exactly; `blocked` and the panel width are honored
+    # without Accelerate too (Julia's BLAS does the trailing updates).
+    withenv("BLAB_COUPLED_DENSE_LU" => "lapack") do
+        @test CC._dense_lu_kind(n) == :lapack
+        @test CC._blocked_lu!(copy(dense32)).factors == unblocked.factors
+    end
+    withenv("BLAB_COUPLED_DENSE_LU" => "blocked", "BLAB_COUPLED_HOST_ZGEMM" => "blas",
+            "BLAB_COUPLED_DENSE_LU_PANEL" => "256") do
+        @test CC._dense_lu_kind(n) == :blocked
+        @test CC._dense_lu_kind(256) == :lapack
+        narrow_panels = CC._blocked_lu!(copy(dense32))
+        @test relative(dense32[narrow_panels.p, :], narrow_panels.L * narrow_panels.U) <= 8 * sqrt(n) * eps(Float32)
+    end
+    withenv("BLAB_COUPLED_DENSE_LU_PANEL" => "0") do
+        @test_throws ErrorException CC._dense_lu_panel()
+    end
+    withenv("BLAB_COUPLED_DENSE_LU" => "fast") do
+        @test_throws ErrorException CC._dense_lu_kind(n)
+    end
+
+    # The full system is `base` plus coupling * schur on (rows, columns); columns may repeat
+    # (two interface vertices on one BEM vertex). Kept implicit, the refined solve must match a
+    # Float64 LU of the full matrix to its backward error.
+    m = 400
+    basis = qr(randn(ComplexF64, m, m)).Q
+    base = Matrix(basis * Diagonal(ComplexF64.(exp10.(range(0, -4; length=m)))) * qr(randn(ComplexF64, m, m)).Q')
+    rows = 1:300
+    parts = map([collect(31:60), [101, 102, 102, 140, 141]]) do columns
+        coupling = randn(ComplexF64, length(rows), 7)
+        schur = 1e-3 .* randn(ComplexF64, 7, length(columns))
+        CC.FluxProductPart(collect(columns), coupling, ComplexF32.(coupling), 1:7, schur)
+    end
+    full = copy(base)
+    for part in parts
+        product = part.coupling_parent * part.schur
+        for (local_column, column) in enumerate(part.columns)
+            full[rows, column] .+= product[:, local_column]
+        end
+    end
+    rhs = randn(ComplexF64, m, 3)
+    reference = lu(full) \ rhs
+    implicit = CC.RefinedDenseLU(copy(base); correction=CC.FluxProductCorrection(rows, parts))
+    solution = implicit \ rhs
+    @test relative(reference, solution) < 1e-9
+    @test implicit.backward_error <= 1
+    @test relative(opnorm(full, Inf), implicit.matrix_norm) < 1e-6
+    @test CC.dense_solver_diagnostics((factorization=implicit,))["dense_flux_products"] == "implicit"
+    @test CC.dense_solver_diagnostics((factorization=implicit,))["dense_lu"] == "lapack"   # m = 400: one panel
+    # Only the Float32 copy is dropped once the factored matrix is formed.
+    @test all(isempty(part.coupling32_parent) for part in implicit.correction.parts)
+    # A non-contiguous component is read through a copy of its columns, a contiguous one through a view.
+    interface64 = randn(ComplexF64, 5, 6)
+    copied = CC.FluxProductPart([1, 2], (dofs=[2, 5], contiguous=false), interface64, ComplexF32.(interface64), ones(2, 2))
+    viewed = CC.FluxProductPart([1, 2], (dofs=[3, 4], contiguous=true), interface64, ComplexF32.(interface64), ones(2, 2))
+    @test CC._coupling(copied) == interface64[:, [2, 5]] && CC._coupling32(copied) == ComplexF32.(interface64[:, [2, 5]])
+    @test CC._coupling(viewed) == interface64[:, 3:4] && viewed.coupling_parent === interface64
+    @test CC.dense_solver_diagnostics((factorization=CC.RefinedDenseLU(full),))["dense_flux_products"] == "explicit"
+    # A fallback adds the products to the matrix first, so it factors the full system.
+    huge = @test_logs (:warn, r"outside the Float32 range") CC.RefinedDenseLU(base .* 1e40;
+        correction=CC.FluxProductCorrection(rows, [CC.FluxProductPart(part.columns, part.coupling_parent .* 1e40,
+            part.coupling32_parent, part.dofs, part.schur) for part in parts]))
+    @test !isnothing(huge.fallback) && isnothing(huge.correction)
+    scaled_full = base .* 1e40
+    for part in parts
+        product = (part.coupling_parent .* 1e40) * part.schur
+        for (local_column, column) in enumerate(part.columns)
+            scaled_full[rows, column] .+= product[:, local_column]
+        end
+    end
+    @test relative(lu(scaled_full) \ rhs, huge \ rhs) < 1e-10
+    # A complex entry whose parts fit Float32 but whose modulus does not falls back too.
+    edge = Matrix{ComplexF64}(I, 20, 20); edge[15, 15] = ComplexF64(3e38, 3e38)
+    edge_part = CC.FluxProductPart([3, 4], ones(ComplexF64, 10, 2), ones(ComplexF32, 10, 2), 1:2, zeros(ComplexF64, 2, 2))
+    edge_refined = @test_logs (:warn, r"outside the Float32 range") CC.RefinedDenseLU(edge;
+        correction=CC.FluxProductCorrection(1:10, [edge_part]))
+    @test !isnothing(edge_refined.fallback)
+    # NaN products (a failed mass presolve) are caught once added, as an explicit matrix would be.
+    nan_part = CC.FluxProductPart([3, 4], ones(ComplexF64, 10, 2), ones(ComplexF32, 10, 2), 1:2,
+        fill(ComplexF64(NaN), 2, 2))
+    @test_throws ArgumentError CC.RefinedDenseLU(Matrix{ComplexF64}(I, 20, 20);
+        correction=CC.FluxProductCorrection(1:10, [nan_part]))
+end
+
 @testset "Double-precision FEM matrices (BLAB_COUPLED_FEM_FLOAT64)" begin
     mesh32 = load_gmsh41_volume(joinpath(CONDENSED_FIXTURE_ROOT, "femvolume.msh"), Float32(0.001))
     vertex_count = length(mesh32.vertices)
