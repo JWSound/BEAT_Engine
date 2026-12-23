@@ -13,12 +13,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Only the maintainer-owned 0.15.0 branch and its merge use the local Mac.
   cpu:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ github.event.pull_request.number == 130 && matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS","ARM64","metal"]') || matrix.os }}
+    runs-on: >-
+      ${{ ((github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'release/beat-0.15.0') ||
+         (github.event_name == 'push' &&
+          contains(github.event.head_commit.message, 'from JWSound/release/beat-0.15.0'))) && matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS","ARM64","metal"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -71,7 +76,11 @@ jobs:
   # Kernel correctness needs a self-hosted Apple Silicon runner; that belongs
   # in hardware.yml alongside cuda and rocm, not here.
   metal:
-    runs-on: ${{ github.event.pull_request.number == 130 && fromJSON('["self-hosted","macOS","ARM64","metal"]') || 'macos-latest' }}
+    runs-on: >-
+      ${{ ((github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'release/beat-0.15.0') ||
+         (github.event_name == 'push' &&
+          contains(github.event.head_commit.message, 'from JWSound/release/beat-0.15.0'))) && fromJSON('["self-hosted","macOS","ARM64","metal"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -115,7 +124,11 @@ jobs:
   # The tight time threshold is applied on the self-hosted accelerator runner
   # (hardware.yml) and on developers' own machines, where the host is stable.
   sweep-benchmark:
-    runs-on: ${{ github.event.pull_request.number == 130 && fromJSON('["self-hosted","macOS","ARM64","metal"]') || 'macos-latest' }}
+    runs-on: >-
+      ${{ ((github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'release/beat-0.15.0') ||
+         (github.event_name == 'push' &&
+          contains(github.event.head_commit.message, 'from JWSound/release/beat-0.15.0'))) && fromJSON('["self-hosted","macOS","ARM64","metal"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
