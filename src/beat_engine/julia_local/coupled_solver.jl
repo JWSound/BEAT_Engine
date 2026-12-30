@@ -21,7 +21,7 @@ const BEAT_COMPILED_BUNDLE_NAME = let
             directory == "julia_rocm" ? "rocm" :
             directory == "julia_metal" ? "metal" : "cpu"
     end
-    # Only the CPU and Metal compiled bundles exist so far; others take the fallback.
+    hint == "cuda" ? :BeatEngineCompiledCudaBundle :
     hint == "metal" ? :BeatEngineCompiledMetalBundle :
         hint == "cpu" ? :BeatEngineCompiledCpuBundle : nothing
 end
@@ -33,7 +33,10 @@ if BEAT_COMPILED_BUNDLE_NAME === :BeatEngineCompiledMetalBundle && get(ENV, "BLA
     @eval import Metal
 end
 
-using JSON
+# Load CUDA and its extensions in the same order as the package image.
+if BEAT_COMPILED_BUNDLE_NAME !== :BeatEngineCompiledCudaBundle
+    using JSON
+end
 
 const BEAT_COMPILED_BUNDLE_ERROR = Ref{Union{Nothing,String}}(nothing)
 const BEAT_COMPILED_BUNDLE = if get(ENV, "BLAB_BEAT_ENGINE_BUNDLE", "1") == "0" || BEAT_COMPILED_BUNDLE_NAME === nothing
@@ -49,6 +52,8 @@ else
         nothing
     end
 end
+
+using JSON
 
 if BEAT_COMPILED_BUNDLE === nothing
     include(joinpath(@__DIR__, "BeatEngineCompiledDriver.jl"))

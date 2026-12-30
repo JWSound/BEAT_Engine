@@ -165,12 +165,12 @@ function coupled_workload_request(; tiny::Bool=false, bem_backend::String="cpu",
             "static_condensation" => true, "symmetry" => "off"))
 end
 
-# Resolve the engine's defaults for `defaults` (`:metal` or `:cpu`, the backend
+# Resolve the engine's defaults for `defaults` (`:metal`, `:cuda` or `:cpu`, the backend
 # whose configuration the workload should cache) with installation-machine
 # overrides cleared, then apply them to CPU BEM assembly. Never launch an engine
 # kernel while generating a package image (as in the exterior workload).
 function coupled_workload_environment(; mumps::Bool, defaults::Symbol=:metal)
-    defaults in (:metal, :cpu) || error("coupled workload defaults must be :metal or :cpu; got $defaults")
+    defaults in (:metal, :cpu, :cuda) || error("coupled workload defaults must be :metal, :cuda or :cpu; got $defaults")
     cc = BeatEngineCoupledCondensed
     # The solver's own per-switch resolvers, so the workload pins exactly what an unset
     # environment selects on `defaults` (a bare `_coupled_mode` would miss per-backend defaults).

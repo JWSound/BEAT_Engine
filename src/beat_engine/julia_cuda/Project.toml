@@ -1,4 +1,5 @@
 [deps]
+BeatEngineCompiledCudaBundle = "a525630c-759b-47b3-8769-f12acda6298c"
 BeatEngineCudaBundle = "aa7a0c21-3b52-49c6-ab84-5144b7b391ac"
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 CUDSS = "45b445bb-4962-46a0-9369-b4df9d0f772e"

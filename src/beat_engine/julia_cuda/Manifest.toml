@@ -2,7 +2,7 @@
 
 julia_version = "1.12.7"
 manifest_format = "2.0"
-project_hash = "1c6af29a232ef3a9024416f60723313578ae114d"
+project_hash = "103c78274fa8fd99500c287caf4637433a1fbea0"
 
 [[deps.AbstractFFTs]]
 deps = ["LinearAlgebra"]
@@ -63,6 +63,12 @@ version = "0.6.2"
 [[deps.Base64]]
 uuid = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
 version = "1.11.0"
+
+[[deps.BeatEngineCompiledCudaBundle]]
+deps = ["Base64", "CUDA", "CUDSS", "JSON", "LinearAlgebra", "PrecompileTools", "Printf", "SHA", "SparseArrays", "StaticArrays", "Statistics"]
+path = "../julia_engine/BeatEngineCompiledCudaBundle"
+uuid = "a525630c-759b-47b3-8769-f12acda6298c"
+version = "0.1.0"
 
 [[deps.BeatEngineCudaBundle]]
 deps = ["Base64", "CUDA", "JSON", "LinearAlgebra", "PrecompileTools", "Printf", "SHA", "Serialization", "SparseArrays", "StaticArrays", "Statistics", "p7zip_jll"]

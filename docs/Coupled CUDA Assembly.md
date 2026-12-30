@@ -9,6 +9,43 @@ monolithic Metal solves retain individual operators. See
 [Metal Backend](Metal%20Backend.md).
 The exterior-only `burton_miller_assembly` option is independent.
 
+## Worker startup
+
+In the CUDA project, `coupled_solver.jl` loads `BeatEngineCompiledCudaBundle`.
+Julia builds the package image during environment precompilation or on first
+import. To build it explicitly from an instantiated checkout, run
+
+```sh
+julia --startup-file=no --project=src/beat_engine/julia_cuda -e "using BeatEngineCompiledCudaBundle"
+```
+
+The workload runs small coupled requests with and without interface radiation.
+It uses CUDA's condensation settings with host assembly and UMFPACK, keeping
+device buffers and cuDSS handles out of the image.
+
+`BeatEngineCompiledCudaBundle/src/CudaPrecompile.jl` also precompiles the Julia
+host methods specialized for Float32 CUDA arrays, cuDSS condensation, interface
+radiation replay, field evaluation and kernel launches. It builds types only.
+CUDA still selects device code at runtime. The first real request pays for
+device initialization and any remaining compilation. Different cache layouts,
+precisions and solver options can require additional specializations.
+
+When changing coupled result or cache fields, check the signature layouts against
+a fresh Julia worker with `--trace-compile=trace.jl --trace-compile-timing`.
+In particular, inspect the keyword calls for `build_coupled_system` and
+`interface_radiation_traces`. The field order and types of their named tuples
+must match runtime exactly. Run timings again with tracing disabled.
+
+Check `compiled_worker.loaded_bundle` in the ready announcement to confirm
+the package loaded. A missing or failed bundle falls back to the source driver.
+Set `BLAB_BEAT_ENGINE_BUNDLE=0` before launching a fresh worker to force that
+path. Compare `startup_s` plus the first result's `arrival_s` with `--warmup none`
+as described in [Benchmarking](Benchmarking.md). Run the startup regression with
+
+```sh
+julia --project=src/beat_engine/julia_cuda src/beat_engine/julia_local/tests/compiled_cuda_worker_tests.jl
+```
+
 ## Formulation and data flow
 
 Using the existing P1 pressure and DP0 normal-derivative spaces,
