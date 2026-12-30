@@ -35,6 +35,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: python -m pip install -e .
       - run: python -m beat_engine instantiate --backend ${{ inputs.backend }}
+      - name: Test the compiled CUDA worker
+        if: inputs.backend == 'cuda'
+        run: julia --threads=2 --startup-file=no --project=src/beat_engine/julia_cuda src/beat_engine/julia_local/tests/compiled_cuda_worker_tests.jl
       - run: python scripts/qualify_accelerator.py
       - uses: actions/upload-artifact@v4
         if: always()
